@@ -6,6 +6,7 @@ node_modules/
 dist/
 apps/desktop/dist/
 apps/desktop/src-tauri/target/
+*.tsbuildinfo
 
 # Local SQLite database & isolated worktrees
 *.db
