@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+.bun/
+
+# Build outputs
+dist/
+apps/desktop/dist/
+apps/desktop/src-tauri/target/
+
+# Local SQLite database & isolated worktrees
+*.db
+*.db-shm
+*.db-wal
+.agente-proactivo/
+.worktrees/
+
+# Environment & secrets
+.env
+.env.local
+
+# OS & editor
+.DS_Store
+Thumbs.db
+*.log

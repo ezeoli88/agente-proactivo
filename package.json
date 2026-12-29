@@ -1,0 +1,18 @@
+{
+  "name": "agente-proactivo",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev:daemon": "bun run --cwd apps/daemon dev",
+    "dev:web": "bun run --cwd apps/desktop dev",
+    "dev:desktop": "bun run --cwd apps/desktop tauri dev",
+    "build:web": "bun run --cwd apps/desktop build",
+    "build:desktop": "bun run --cwd apps/desktop tauri build",
+    "test": "bun test apps/daemon/tests",
+    "typecheck": "bun run --cwd packages/shared typecheck && bun run --cwd apps/daemon typecheck && bun run --cwd apps/desktop typecheck"
+  }
+}

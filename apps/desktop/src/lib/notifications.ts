@@ -1,0 +1,39 @@
+/**
+ * Dispatches a native Windows Toast notification via Tauri v2 when running
+ * inside the desktop app, falling back cleanly to browser Notifications in web dev mode.
+ */
+export async function sendDesktopNotification(
+  title: string,
+  body: string,
+): Promise<void> {
+  const isTauri =
+    typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+  if (isTauri) {
+    try {
+      const mod = await import("@tauri-apps/plugin-notification");
+      let granted = await mod.isPermissionGranted();
+      if (!granted) {
+        const perm = await mod.requestPermission();
+        granted = perm === "granted";
+      }
+      if (granted) {
+        mod.sendNotification({ title, body });
+      }
+      return;
+    } catch {
+      // fall through to web notification fallback
+    }
+  }
+
+  if (typeof Notification !== "undefined") {
+    if (Notification.permission === "granted") {
+      new Notification(title, { body });
+    } else if (Notification.permission === "default") {
+      const perm = await Notification.requestPermission();
+      if (perm === "granted") {
+        new Notification(title, { body });
+      }
+    }
+  }
+}
