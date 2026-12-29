@@ -1,11 +1,15 @@
+import { existsSync } from "node:fs";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import type {
   BotConfig,
-  BotMood,
   DaemonSnapshot,
   EffortLevel,
+  GoalStatus,
   ProviderId,
+  ScheduleAction,
+  ScheduleKind,
+  SurfaceId,
 } from "@agente-proactivo/shared";
 import {
   buildRemoteAccessInfo,
@@ -14,14 +18,28 @@ import {
 } from "./config";
 import type { Store } from "./db";
 import type { EventHub } from "./events";
+import type { GitHubIdentityService } from "./github/identity";
 import type { GitHubPoller } from "./github/poller";
+import type { DreamingEngine } from "./memory/dreaming";
+import { isMemoryFileName, type MemoryStore } from "./memory/store";
 import type { Orchestrator } from "./orchestrator";
+import type { ModelRegistry } from "./runner/models";
+import {
+  computeNextCronRun,
+  resolveRelativeOrIsoTime,
+  type AgentScheduler,
+} from "./runtime/scheduler";
 
 export interface ServerDeps {
   store: Store;
   events: EventHub;
   orchestrator: Orchestrator;
   poller: GitHubPoller;
+  github?: GitHubIdentityService;
+  models: ModelRegistry;
+  memory: MemoryStore;
+  dreaming: DreamingEngine;
+  scheduler: AgentScheduler;
   runtime: DaemonRuntimeConfig;
 }
 
@@ -61,14 +79,184 @@ export function authorizeRemoteRequest(params: {
   return { ok: true };
 }
 
+function parseSurfaceHeader(raw: string | undefined): SurfaceId {
+  if (raw === "desktop" || raw === "web" || raw === "android" || raw === "system") {
+    return raw;
+  }
+  return "web";
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function renderMobileInstallHtml(params: {
+  botName: string;
+  baseUrl: string;
+  token: string;
+  apkAvailable: boolean;
+  apkSizeBytes: number | null;
+}): string {
+  const sizeLabel =
+    params.apkSizeBytes !== null
+      ? `${(params.apkSizeBytes / (1024 * 1024)).toFixed(1)} MB`
+      : null;
+  const downloadUrl = `/download/agente-proactivo.apk?token=${encodeURIComponent(params.token)}`;
+  const pairDeepLink = `agenteproactivo://pair?url=${encodeURIComponent(params.baseUrl)}&token=${encodeURIComponent(params.token)}`;
+  const pairingJson = JSON.stringify({
+    url: params.baseUrl,
+    token: params.token,
+  });
+
+  return `<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>${escapeHtml(params.botName)} — Instalar App Android</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      background: #faf9f7;
+      color: #18181b;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, system-ui, sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .card {
+      width: 100%;
+      max-width: 420px;
+      background: #ffffff;
+      border: 1px solid rgba(24,24,27,0.1);
+      border-radius: 20px;
+      padding: 28px 22px;
+      box-shadow: 0 12px 32px rgba(0,0,0,0.06);
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .head {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 10px;
+    }
+    h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.02em; }
+    p { margin: 0; font-size: 13.5px; line-height: 1.5; color: #52525b; }
+    .step {
+      background: #f5f4f1;
+      border: 1px solid rgba(24,24,27,0.08);
+      border-radius: 14px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .step-title { font-size: 12.5px; font-weight: 600; color: #18181b; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      width: 100%;
+      padding: 12px 16px;
+      border-radius: 11px;
+      font-size: 14px;
+      font-weight: 500;
+      text-decoration: none;
+      border: 0;
+      cursor: pointer;
+    }
+    .btn-primary { background: #18181b; color: #ffffff; }
+    .btn-outline { background: #ffffff; color: #18181b; border: 1px solid rgba(24,24,27,0.18); }
+    .btn-disabled { background: #e4e4e7; color: #71717a; pointer-events: none; }
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      color: #52525b;
+      word-break: break-all;
+    }
+    .hint { font-size: 12px; color: #71717a; line-height: 1.45; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="head">
+      <svg width="56" height="56" viewBox="0 0 56 56" aria-hidden="true">
+        <defs>
+          <radialGradient id="g" cx="35%" cy="30%" r="70%">
+            <stop offset="0%" stop-color="#3a3a44" />
+            <stop offset="60%" stop-color="#1c1c21" />
+            <stop offset="100%" stop-color="#101013" />
+          </radialGradient>
+        </defs>
+        <circle cx="28" cy="28" r="24" fill="url(#g)" />
+        <ellipse cx="20" cy="17" rx="6" ry="2.8" transform="rotate(-32 20 17)" fill="rgba(255,255,255,0.22)" />
+        <ellipse cx="21" cy="28" rx="2.7" ry="4.5" fill="#fafaf9" />
+        <ellipse cx="35" cy="28" rx="2.7" ry="4.5" fill="#fafaf9" />
+      </svg>
+      <h1>${escapeHtml(params.botName)} para Android</h1>
+      <p>Descargá e instalá la app nativa. Ya viene vinculada automáticamente con tu PC por Tailscale.</p>
+    </div>
+
+    <div class="step">
+      <div class="step-title">Instalar y abrir</div>
+      ${
+        params.apkAvailable
+          ? `<a class="btn btn-primary" href="${downloadUrl}">Descargar APK${sizeLabel ? ` (${sizeLabel})` : ""}</a>
+             <div class="hint">Al terminar, abrí el archivo, tocá <strong>Instalar</strong> y luego <strong>Abrir</strong>. Entra directo a tu chat sin volver a escanear ningún QR.</div>`
+          : `<span class="btn btn-disabled">APK aún no compilado</span>
+             <div class="hint">Ejecutá <code>bun run build:android</code> en tu PC para generar el APK.</div>`
+      }
+    </div>
+
+    <details class="step">
+      <summary class="step-title" style="cursor:pointer">¿Ya tenías la app instalada o rotaste el token?</summary>
+      <a class="btn btn-outline" href="${pairDeepLink}">Re-vincular app instalada</a>
+      <div class="mono">${escapeHtml(params.baseUrl)}</div>
+      <button type="button" class="btn btn-outline" id="copyBtn">Copiar JSON de conexión</button>
+    </details>
+  </main>
+
+  <script>
+    const payload = ${JSON.stringify(pairingJson)};
+    document.getElementById("copyBtn").addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(payload);
+        document.getElementById("copyBtn").textContent = "Copiado ✓";
+      } catch {
+        prompt("Copiá este JSON:", payload);
+      }
+    });
+  </script>
+</body>
+</html>`;
+}
+
 export function createSnapshot(deps: ServerDeps): DaemonSnapshot {
   const config = deps.store.getConfig();
   return {
     config,
     mood: deps.orchestrator.getMood(),
-    remote: buildRemoteAccessInfo(config, deps.runtime.port),
+    remote: buildRemoteAccessInfo(config, deps.runtime.port, deps.runtime.apkPath),
     availableClis: detectAvailableClis(),
+    models: deps.models.getCatalogs(),
+    runtime: deps.orchestrator.getRuntimeState(),
     watched: deps.store.listWatched(),
+    goals: deps.store.listGoals(),
+    schedules: deps.store.listSchedules(),
+    memory: deps.memory.listFiles(),
+    traces: deps.store.listTraces(50),
     messages: deps.store.listOrchestratorMessages(),
     threads: deps.store.listThreads(),
   };
@@ -77,12 +265,17 @@ export function createSnapshot(deps: ServerDeps): DaemonSnapshot {
 export function createHttpApp(deps: ServerDeps): Hono {
   const app = new Hono();
 
+  app.use("*", async (c, next) => {
+    c.header("Access-Control-Allow-Private-Network", "true");
+    await next();
+  });
+
   app.use(
     "*",
     cors({
       origin: "*",
-      allowMethods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-      allowHeaders: ["Content-Type", "Authorization"],
+      allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+      allowHeaders: ["Content-Type", "Authorization", "X-Agente-Surface"],
     }),
   );
 
@@ -104,6 +297,77 @@ export function createHttpApp(deps: ServerDeps): Hono {
     await next();
   });
 
+  // ==================== MOBILE APK INSTALL & DOWNLOAD ====================
+
+  const checkRemoteForWeb = (c: {
+    req: {
+      header: (name: string) => string | undefined;
+      query: (name: string) => string | undefined;
+    };
+  }) => {
+    const remoteIp =
+      c.req.header("x-agente-remote-ip") ??
+      c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ??
+      "127.0.0.1";
+    return authorizeRemoteRequest({
+      remoteIp,
+      authHeader: c.req.header("authorization"),
+      queryToken: c.req.query("token"),
+      config: deps.store.getConfig(),
+    });
+  };
+
+  app.get("/mobile", (c) => {
+    const auth = checkRemoteForWeb(c);
+    if (!auth.ok) {
+      return c.html(
+        `<!doctype html><html lang="es"><body style="font-family:system-ui;padding:32px;max-width:420px;margin:auto;color:#18181b"><h2>Acceso restringido</h2><p>${escapeHtml(auth.reason ?? "Escanea nuevamente el QR desde Ajustes en tu PC.")}</p></body></html>`,
+        auth.status ?? 401,
+      );
+    }
+    const config = deps.store.getConfig();
+    const remote = buildRemoteAccessInfo(
+      config,
+      deps.runtime.port,
+      deps.runtime.apkPath,
+    );
+    const reqUrl = new URL(c.req.url);
+    const baseUrl = remote.tailscaleUrl ?? `${reqUrl.protocol}//${reqUrl.host}`;
+    return c.html(
+      renderMobileInstallHtml({
+        botName: config.name,
+        baseUrl,
+        token: config.remoteToken,
+        apkAvailable: remote.apkAvailable,
+        apkSizeBytes: remote.apkSizeBytes,
+      }),
+    );
+  });
+
+  app.get("/download/agente-proactivo.apk", (c) => {
+    const auth = checkRemoteForWeb(c);
+    if (!auth.ok) {
+      return c.json({ error: auth.reason }, auth.status ?? 401);
+    }
+    const apkPath = deps.runtime.apkPath;
+    if (!apkPath || !existsSync(apkPath)) {
+      return c.json(
+        { error: "APK no compilado todavía. Ejecuta: bun run build:android" },
+        404,
+      );
+    }
+    const file = Bun.file(apkPath);
+    return new Response(file, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/vnd.android.package-archive",
+        "Content-Disposition": 'attachment; filename="agente-proactivo.apk"',
+        "Content-Length": String(file.size),
+        "Cache-Control": "no-store",
+      },
+    });
+  });
+
   app.get("/api/health", (c) =>
     c.json({
       ok: true,
@@ -121,38 +385,277 @@ export function createHttpApp(deps: ServerDeps): Hono {
     deps.events.emit({ type: "config.updated", data: updated });
     deps.events.emit({
       type: "remote.updated",
-      data: buildRemoteAccessInfo(updated, deps.runtime.port),
+      data: buildRemoteAccessInfo(updated, deps.runtime.port, deps.runtime.apkPath),
     });
     deps.events.emit({
       type: "mood.changed",
       data: { mood: deps.orchestrator.getMood() },
     });
+    deps.orchestrator.emitRuntimeState();
     return c.json({
       config: updated,
-      remote: buildRemoteAccessInfo(updated, deps.runtime.port),
+      remote: buildRemoteAccessInfo(updated, deps.runtime.port, deps.runtime.apkPath),
     });
   });
 
   app.post("/api/config/rotate-token", (c) => {
     const updated = deps.store.rotateRemoteToken();
-    const remote = buildRemoteAccessInfo(updated, deps.runtime.port);
+    const remote = buildRemoteAccessInfo(
+      updated,
+      deps.runtime.port,
+      deps.runtime.apkPath,
+    );
     deps.events.emit({ type: "config.updated", data: updated });
     deps.events.emit({ type: "remote.updated", data: remote });
     return c.json({ config: updated, remote });
   });
 
-  app.post("/api/mood", async (c) => {
-    const body = (await c.req.json()) as { mood?: BotMood };
-    if (!body.mood) return c.json({ error: "mood requerido" }, 400);
-    if (body.mood === "paused") {
-      const updated = deps.store.updateConfig({ paused: true });
-      deps.events.emit({ type: "config.updated", data: updated });
-    } else if (deps.store.getConfig().paused) {
-      const updated = deps.store.updateConfig({ paused: false });
-      deps.events.emit({ type: "config.updated", data: updated });
+  // ==================== RUNTIME & GOVERNANCE ====================
+
+  app.get("/api/runtime", (c) => c.json(deps.orchestrator.getRuntimeState()));
+
+  app.post("/api/runtime/kill-switch", (c) => {
+    const res = deps.orchestrator.activateKillSwitch();
+    return c.json(res);
+  });
+
+  app.post("/api/runtime/resume", (c) => {
+    const config = deps.orchestrator.resumeFromKillSwitch();
+    return c.json({ config, runtime: deps.orchestrator.getRuntimeState() });
+  });
+
+  app.delete("/api/runtime/queue/orchestrator/:id", (c) => {
+    const ok = deps.orchestrator.cancelQueuedOrchestratorMessage(c.req.param("id"));
+    return c.json({ ok, runtime: deps.orchestrator.getRuntimeState() });
+  });
+
+  app.delete("/api/runtime/queue/threads/:threadId/:id", (c) => {
+    const ok = deps.orchestrator.cancelQueuedThreadMessage(
+      c.req.param("threadId"),
+      c.req.param("id"),
+    );
+    return c.json({ ok, runtime: deps.orchestrator.getRuntimeState() });
+  });
+
+  // ==================== DYNAMIC MODEL CATALOGS ====================
+
+  app.get("/api/models", (c) => c.json(deps.models.getCatalogs()));
+
+  app.post("/api/models/refresh", async (c) => {
+    const catalogs = await deps.models.refreshAll();
+    const reconciled = deps.store.reconcileConfigWithCatalogs(catalogs);
+    if (reconciled) {
+      deps.events.emit({ type: "config.updated", data: reconciled });
     }
-    deps.orchestrator.setMood(body.mood);
-    return c.json({ mood: deps.orchestrator.getMood() });
+    deps.events.emit({ type: "models.updated", data: catalogs });
+    return c.json({
+      models: catalogs,
+      config: reconciled ?? deps.store.getConfig(),
+    });
+  });
+
+  // ==================== GOALS ====================
+
+  app.get("/api/goals", (c) => c.json(deps.store.listGoals()));
+
+  app.post("/api/goals", async (c) => {
+    const body = (await c.req.json()) as {
+      title?: string;
+      description?: string;
+      successCriteria?: string;
+      repo?: string | null;
+      cadenceMinutes?: number;
+    };
+    const title = body.title?.trim();
+    if (!title) return c.json({ error: "title requerido" }, 400);
+
+    const created = deps.store.createGoal({
+      title,
+      description: body.description,
+      successCriteria: body.successCriteria,
+      repo: body.repo,
+      cadenceMinutes: body.cadenceMinutes,
+    });
+    deps.events.emit({ type: "goals.updated", data: deps.store.listGoals() });
+    return c.json(created, 201);
+  });
+
+  app.patch("/api/goals/:id", async (c) => {
+    const body = (await c.req.json()) as Partial<{
+      title: string;
+      description: string;
+      successCriteria: string;
+      repo: string | null;
+      status: GoalStatus;
+      progressNote: string;
+      cadenceMinutes: number;
+    }>;
+    const updated = deps.store.updateGoal(c.req.param("id"), body);
+    if (!updated) return c.json({ error: "Objetivo no encontrado" }, 404);
+    deps.events.emit({ type: "goals.updated", data: deps.store.listGoals() });
+    return c.json(updated);
+  });
+
+  app.delete("/api/goals/:id", (c) => {
+    const ok = deps.store.deleteGoal(c.req.param("id"));
+    if (!ok) return c.json({ error: "Objetivo no encontrado" }, 404);
+    deps.events.emit({ type: "goals.updated", data: deps.store.listGoals() });
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/goals/:id/run", async (c) => {
+    const goal = deps.store.getGoal(c.req.param("id"));
+    if (!goal) return c.json({ error: "Objetivo no encontrado" }, 404);
+    const now = new Date();
+    const nextCheckAt =
+      goal.cadenceMinutes > 0 && goal.status === "active"
+        ? new Date(now.getTime() + goal.cadenceMinutes * 60_000).toISOString()
+        : goal.nextCheckAt;
+    deps.store.updateGoal(goal.id, {
+      lastCheckedAt: now.toISOString(),
+      nextCheckAt,
+    });
+    deps.events.emit({ type: "goals.updated", data: deps.store.listGoals() });
+    await deps.orchestrator.handleGoalReview(goal, "manual");
+    return c.json({ ok: true, goal: deps.store.getGoal(goal.id) });
+  });
+
+  // ==================== SCHEDULES ====================
+
+  app.get("/api/schedules", (c) => c.json(deps.store.listSchedules()));
+
+  app.post("/api/schedules", async (c) => {
+    const body = (await c.req.json()) as {
+      title?: string;
+      kind?: ScheduleKind;
+      action?: ScheduleAction;
+      prompt?: string;
+      cronExpr?: string | null;
+      runAt?: string | null;
+      goalId?: string | null;
+    };
+    const title = body.title?.trim();
+    if (!title) return c.json({ error: "title requerido" }, 400);
+
+    const kind: ScheduleKind =
+      body.kind ?? (body.cronExpr?.trim() ? "cron" : "once");
+    const nextRunAt =
+      kind === "cron" && body.cronExpr
+        ? computeNextCronRun(body.cronExpr)
+        : body.runAt
+          ? resolveRelativeOrIsoTime(body.runAt)
+          : null;
+
+    if (!nextRunAt) {
+      return c.json(
+        {
+          error:
+            kind === "cron"
+              ? "Expresión cron inválida (usa 5 campos: min hora día mes dow)"
+              : "Fecha/delay inválido (usa +15m, +2h, +1d o ISO)",
+        },
+        400,
+      );
+    }
+
+    const created = deps.store.createSchedule({
+      title,
+      kind,
+      action: body.action ?? "orchestrator_prompt",
+      prompt: body.prompt ?? title,
+      cronExpr: kind === "cron" ? body.cronExpr?.trim() ?? null : null,
+      nextRunAt,
+      enabled: true,
+      createdBy: "user",
+      goalId: body.goalId ?? null,
+    });
+    deps.events.emit({
+      type: "schedules.updated",
+      data: deps.store.listSchedules(),
+    });
+    return c.json(created, 201);
+  });
+
+  app.patch("/api/schedules/:id", async (c) => {
+    const cur = deps.store.getSchedule(c.req.param("id"));
+    if (!cur) return c.json({ error: "Schedule no encontrado" }, 404);
+    const body = (await c.req.json()) as Partial<{
+      title: string;
+      prompt: string;
+      cronExpr: string | null;
+      enabled: boolean;
+    }>;
+
+    let nextRunAt = cur.nextRunAt;
+    const nextCron =
+      body.cronExpr !== undefined ? body.cronExpr : cur.cronExpr;
+    if (cur.kind === "cron" && nextCron && (body.cronExpr !== undefined || body.enabled === true)) {
+      const computed = computeNextCronRun(nextCron);
+      if (!computed) {
+        return c.json({ error: "Expresión cron inválida" }, 400);
+      }
+      nextRunAt = computed;
+    }
+
+    const updated = deps.store.updateSchedule(cur.id, {
+      ...body,
+      nextRunAt,
+    });
+    deps.events.emit({
+      type: "schedules.updated",
+      data: deps.store.listSchedules(),
+    });
+    return c.json(updated);
+  });
+
+  app.delete("/api/schedules/:id", (c) => {
+    const ok = deps.store.deleteSchedule(c.req.param("id"));
+    if (!ok) return c.json({ error: "Schedule no encontrado" }, 404);
+    deps.events.emit({
+      type: "schedules.updated",
+      data: deps.store.listSchedules(),
+    });
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/schedules/:id/run", async (c) => {
+    const updated = await deps.scheduler.runScheduleNow(c.req.param("id"));
+    if (!updated) return c.json({ error: "Schedule no encontrado" }, 404);
+    return c.json(updated);
+  });
+
+  // ==================== MEMORY & DREAMING ====================
+
+  app.get("/api/memory", (c) => c.json(deps.memory.listFiles()));
+
+  app.put("/api/memory/:name", async (c) => {
+    const name = c.req.param("name");
+    if (!isMemoryFileName(name)) {
+      return c.json({ error: "Archivo de memoria no permitido" }, 400);
+    }
+    const body = (await c.req.json()) as { content?: string };
+    if (typeof body.content !== "string") {
+      return c.json({ error: "content requerido" }, 400);
+    }
+    const updated = deps.memory.writeFile(name, body.content);
+    deps.events.emit({ type: "memory.updated", data: deps.memory.listFiles() });
+    return c.json(updated);
+  });
+
+  app.post("/api/memory/dream", async (c) => {
+    const res = await deps.dreaming.runDream({ trigger: "manual", force: true });
+    return c.json({
+      ...res,
+      memory: deps.memory.listFiles(),
+      runtime: deps.orchestrator.getRuntimeState(),
+    });
+  });
+
+  // ==================== OBSERVABILITY TRACES ====================
+
+  app.get("/api/traces", (c) => {
+    const limit = Math.min(200, Math.max(1, Number(c.req.query("limit") || 50)));
+    return c.json(deps.store.listTraces(limit));
   });
 
   // ==================== WATCHED REPOS / PRS ====================
@@ -171,17 +674,29 @@ export function createHttpApp(deps: ServerDeps): Hono {
     let prNumber: number | null = body.prNumber ?? null;
 
     if (!repo && body.spec) {
-      const [repoPart, prPart] = body.spec.trim().split("#");
-      repo = repoPart.trim();
-      if (prPart) {
-        const parsed = Number.parseInt(prPart, 10);
-        if (!Number.isNaN(parsed)) prNumber = parsed;
+      if (deps.github) {
+        if (!body.spec.includes("/")) {
+          await deps.github.getProfile();
+        }
+        const resolved = deps.github.resolveRepoSpec(body.spec);
+        repo = resolved.repo ?? "";
+        if (resolved.prNumber !== null) prNumber = resolved.prNumber;
+      } else {
+        const [repoPart, prPart] = body.spec.trim().split("#");
+        repo = repoPart.trim();
+        if (prPart) {
+          const parsed = Number.parseInt(prPart, 10);
+          if (!Number.isNaN(parsed)) prNumber = parsed;
+        }
       }
+    } else if (repo && !repo.includes("/") && deps.github) {
+      await deps.github.getProfile();
+      repo = deps.github.resolveRepoSpec(repo).repo ?? repo;
     }
 
     if (!repo || !repo.includes("/")) {
       return c.json(
-        { error: "Usa el formato owner/repo o owner/repo#123" },
+        { error: "Usa el formato owner/repo, repo (con gh activo) o owner/repo#123" },
         400,
       );
     }
@@ -213,7 +728,12 @@ export function createHttpApp(deps: ServerDeps): Hono {
     const body = (await c.req.json()) as { text?: string };
     const text = body.text?.trim();
     if (!text) return c.json({ error: "text requerido" }, 400);
-    const result = await deps.orchestrator.handleOrchestratorMessage(text);
+    const surface = parseSurfaceHeader(c.req.header("x-agente-surface"));
+    const wait = c.req.query("wait") === "1";
+    const result = await deps.orchestrator.handleOrchestratorMessage(text, {
+      surface,
+      wait,
+    });
     return c.json(result, 201);
   });
 
@@ -233,8 +753,11 @@ export function createHttpApp(deps: ServerDeps): Hono {
   // ==================== THREADS (RIGHT PANEL) ====================
 
   app.post("/api/threads", async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as { title?: string };
-    const thread = deps.orchestrator.createManualThread(body.title);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      title?: string;
+      goalId?: string | null;
+    };
+    const thread = deps.orchestrator.createManualThread(body.title, body.goalId);
     return c.json(thread, 201);
   });
 
@@ -244,7 +767,7 @@ export function createHttpApp(deps: ServerDeps): Hono {
       provider?: ProviderId;
       model?: string;
       effort?: EffortLevel;
-      status?: "running" | "done";
+      status?: "running" | "done" | "cancelled";
       title?: string;
     };
     const updated = deps.store.updateThread(id, body);
@@ -263,11 +786,13 @@ export function createHttpApp(deps: ServerDeps): Hono {
     };
     const text = body.text?.trim();
     if (!text) return c.json({ error: "text requerido" }, 400);
+    const surface = parseSurfaceHeader(c.req.header("x-agente-surface"));
     try {
       const updated = await deps.orchestrator.handleThreadMessage(id, text, {
         provider: body.provider,
         model: body.model,
         effort: body.effort,
+        surface,
       });
       return c.json(updated, 201);
     } catch (err) {
@@ -276,6 +801,12 @@ export function createHttpApp(deps: ServerDeps): Hono {
         404,
       );
     }
+  });
+
+  app.post("/api/threads/:id/cancel", (c) => {
+    const updated = deps.orchestrator.cancelThread(c.req.param("id"));
+    if (!updated) return c.json({ error: "Hilo no encontrado" }, 404);
+    return c.json(updated);
   });
 
   app.post("/api/threads/:id/approve", async (c) => {

@@ -3,8 +3,23 @@ import type { ThreadStatus } from "@agente-proactivo/shared";
 export function StatusIcon({
   status,
 }: {
-  status: ThreadStatus | "running" | "done" | "error";
+  status: ThreadStatus | "idle" | "running" | "done" | "error";
 }) {
+  if (status === "idle") {
+    return (
+      <span
+        style={{
+          width: 9,
+          height: 9,
+          borderRadius: 999,
+          border: "1.5px solid var(--ink-3)",
+          display: "inline-block",
+          flexShrink: 0,
+        }}
+        aria-label="Listo para iniciar"
+      />
+    );
+  }
   if (status === "running") {
     return <span className="spin-arc" aria-label="En curso" />;
   }
@@ -35,6 +50,21 @@ export function StatusIcon({
           flexShrink: 0,
         }}
         aria-label="Error"
+      />
+    );
+  }
+  if (status === "cancelled") {
+    return (
+      <span
+        style={{
+          width: 8,
+          height: 8,
+          borderRadius: 2,
+          background: "var(--ink-3)",
+          display: "inline-block",
+          flexShrink: 0,
+        }}
+        aria-label="Cancelado"
       />
     );
   }

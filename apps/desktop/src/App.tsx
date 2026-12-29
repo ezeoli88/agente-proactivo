@@ -1,19 +1,25 @@
 import { useCallback, useEffect, useState } from "react";
-import type {
-  AgentThread,
-  BotConfig,
-  BotMood,
-  DaemonEvent,
-  DaemonSnapshot,
-  EffortLevel,
-  OrchestratorMessage,
-  ProviderId,
-  RemoteAccessInfo,
-  WatchedTarget,
+import {
+  createFallbackCatalogMap,
+  type AgentGoal,
+  type AgentSchedule,
+  type AgentThread,
+  type BotConfig,
+  type BotMood,
+  type DaemonEvent,
+  type DaemonSnapshot,
+  type MemoryFile,
+  type ModelCatalogMap,
+  type OrchestratorMessage,
+  type RemoteAccessInfo,
+  type RunTrace,
+  type RuntimeState,
+  type WatchedTarget,
 } from "@agente-proactivo/shared";
 import { OrchestratorPane } from "./components/OrchestratorPane";
 import { SettingsModal } from "./components/SettingsModal";
 import { ThreadsRail } from "./components/ThreadsRail";
+import { isAndroidApp } from "./lib/androidBridge";
 import { connectDaemonStream, daemonApi } from "./lib/api";
 import { sendDesktopNotification } from "./lib/notifications";
 
@@ -22,9 +28,15 @@ const FALLBACK_CONFIG: BotConfig = {
   finish: "obsidiana",
   paused: false,
   provider: "claude",
-  model: "sonnet-4-6",
+  model: "opus",
   effort: "high",
+  threadUseMainModel: true,
+  threadProvider: "claude",
+  threadModel: "opus",
+  threadEffort: "high",
   pollIntervalMs: 120_000,
+  maxConcurrentThreads: 3,
+  dailyBudgetUsd: 0,
   tailscaleEnabled: false,
   remoteToken: "",
 };
@@ -36,6 +48,24 @@ const FALLBACK_REMOTE: RemoteAccessInfo = {
   tailscaleUrl: null,
   wsUrl: null,
   token: "",
+  mobileInstallUrl: null,
+  pairDeepLink: null,
+  apkAvailable: false,
+  apkSizeBytes: null,
+  apkUpdatedAt: null,
+};
+
+const FALLBACK_RUNTIME: RuntimeState = {
+  orchestratorBusy: false,
+  orchestratorQueueLength: 0,
+  queuedOrchestratorMessages: [],
+  activeThreadIds: [],
+  queuedThreadCounts: {},
+  queuedThreadMessages: {},
+  dreamingActive: false,
+  pendingMemorySignals: 0,
+  lastDreamAt: null,
+  todayCostUsd: 0,
 };
 
 export function App() {
@@ -45,20 +75,55 @@ export function App() {
   const [mood, setMood] = useState<BotMood>("idle");
   const [remote, setRemote] = useState<RemoteAccessInfo>(FALLBACK_REMOTE);
   const [availableClis, setAvailableClis] = useState<Record<string, boolean>>({});
+  const [models, setModels] = useState<ModelCatalogMap>(() =>
+    createFallbackCatalogMap(),
+  );
+  const [runtime, setRuntime] = useState<RuntimeState>(FALLBACK_RUNTIME);
   const [watched, setWatched] = useState<WatchedTarget[]>([]);
+  const [goals, setGoals] = useState<AgentGoal[]>([]);
+  const [schedules, setSchedules] = useState<AgentSchedule[]>([]);
+  const [memory, setMemory] = useState<MemoryFile[]>([]);
+  const [traces, setTraces] = useState<RunTrace[]>([]);
   const [messages, setMessages] = useState<OrchestratorMessage[]>([]);
   const [threads, setThreads] = useState<AgentThread[]>([]);
+  const [orchestratorStream, setOrchestratorStream] = useState("");
+  const [threadStreams, setThreadStreams] = useState<Record<string, string>>({});
 
-  const [rightVisible, setRightVisible] = useState(true);
+  const [isMobileViewport, setIsMobileViewport] = useState(
+    () =>
+      isAndroidApp() ||
+      (typeof window !== "undefined" && window.innerWidth <= 720),
+  );
+  const [rightVisible, setRightVisible] = useState(
+    () =>
+      !(
+        isAndroidApp() ||
+        (typeof window !== "undefined" && window.innerWidth <= 720)
+      ),
+  );
   const [openThreadId, setOpenThreadId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+
+  useEffect(() => {
+    const onResize = () => {
+      setIsMobileViewport(isAndroidApp() || window.innerWidth <= 720);
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   const applySnapshot = useCallback((snap: DaemonSnapshot) => {
     setConfig(snap.config);
     setMood(snap.mood);
     setRemote(snap.remote);
     setAvailableClis(snap.availableClis);
+    if (snap.models) setModels(snap.models);
+    if (snap.runtime) setRuntime(snap.runtime);
     setWatched(snap.watched);
+    setGoals(snap.goals ?? []);
+    setSchedules(snap.schedules ?? []);
+    setMemory(snap.memory ?? []);
+    setTraces(snap.traces ?? []);
     setMessages(snap.messages);
     setThreads(snap.threads);
   }, []);
@@ -78,10 +143,37 @@ export function App() {
         case "mood.changed":
           setMood(ev.data.mood);
           break;
+        case "models.updated":
+          setModels(ev.data);
+          break;
+        case "runtime.updated":
+          setRuntime(ev.data);
+          break;
         case "watched.updated":
           setWatched(ev.data);
           break;
+        case "goals.updated":
+          setGoals(ev.data);
+          break;
+        case "schedules.updated":
+          setSchedules(ev.data);
+          break;
+        case "memory.updated":
+          setMemory(ev.data);
+          break;
+        case "trace.updated":
+          setTraces((prev) => {
+            const exists = prev.some((t) => t.id === ev.data.id);
+            const next = exists
+              ? prev.map((t) => (t.id === ev.data.id ? ev.data : t))
+              : [ev.data, ...prev];
+            return next.slice(0, 60);
+          });
+          break;
         case "orchestrator.message":
+          if (ev.data.role === "bot") {
+            setOrchestratorStream("");
+          }
           setMessages((prev) =>
             prev.some((m) => m.id === ev.data.id) ? prev : [...prev, ev.data],
           );
@@ -90,6 +182,9 @@ export function App() {
           setMessages((prev) =>
             prev.map((m) => (m.id === ev.data.id ? ev.data : m)),
           );
+          break;
+        case "orchestrator.stream":
+          setOrchestratorStream(ev.data.done ? "" : ev.data.text);
           break;
         case "thread.created":
           setThreads((prev) =>
@@ -104,6 +199,16 @@ export function App() {
             return exists
               ? prev.map((t) => (t.id === ev.data.id ? ev.data : t))
               : [ev.data, ...prev];
+          });
+          break;
+        case "thread.stream":
+          setThreadStreams((prev) => {
+            if (ev.data.done) {
+              const next = { ...prev };
+              delete next[ev.data.threadId];
+              return next;
+            }
+            return { ...prev, [ev.data.threadId]: ev.data.text };
           });
           break;
         case "notification":
@@ -143,49 +248,78 @@ export function App() {
     }
   };
 
-  return (
-    <div className="app-shell">
-      <OrchestratorPane
-        config={config}
-        mood={mood}
-        connected={connected}
-        messages={messages}
-        threads={threads}
-        onRename={(name) => void updateConfig({ name })}
-        onSetMood={(nextMood) => {
-          setMood(nextMood);
-          void daemonApi.setMood(nextMood);
-        }}
-        onTogglePause={() => void updateConfig({ paused: !config.paused })}
-        onSimulate={() => void daemonApi.simulateProactiveEvent()}
-        onOpenSettings={() => setSettingsOpen(true)}
-        onToggleRightPanel={() => setRightVisible((v) => !v)}
-        onChangeDefaults={(next) => void updateConfig(next)}
-        onSendMessage={(text) => {
-          setRightVisible(true);
-          void daemonApi.sendOrchestratorMessage(text);
-        }}
-        onOpenThread={(id) => {
-          setRightVisible(true);
-          setOpenThreadId(id);
-        }}
-        onTriggerDecision={(messageId) =>
-          void daemonApi.triggerDecision(messageId)
-        }
-      />
+  const refreshModels = useCallback(async () => {
+    try {
+      const res = await daemonApi.refreshModels();
+      setModels(res.models);
+      setConfig(res.config);
+    } catch {
+      // ignore if daemon unreachable
+    }
+  }, []);
 
-      {rightVisible && (
+  const showChatPane = !isMobileViewport || !rightVisible;
+  const showRightPane = rightVisible;
+
+  return (
+    <div className={`app-shell${isMobileViewport ? " is-mobile" : ""}`}>
+      {showChatPane && (
+        <OrchestratorPane
+          config={config}
+          mood={mood}
+          connected={connected}
+          models={models}
+          runtime={runtime}
+          streamingText={orchestratorStream}
+          messages={messages}
+          threads={threads}
+          onRename={(name) => void updateConfig({ name })}
+          onKillSwitch={() => void daemonApi.killSwitch()}
+          onResumeRuntime={() => void daemonApi.resumeRuntime()}
+          onCancelQueuedMessage={(id) =>
+            void daemonApi.cancelQueuedOrchestratorMessage(id)
+          }
+          onOpenSettings={() => setSettingsOpen(true)}
+          onToggleRightPanel={() => setRightVisible((v) => !v)}
+          onRefreshModels={refreshModels}
+          onChangeDefaults={(next) => void updateConfig(next)}
+          onSendMessage={(text) => {
+            void daemonApi.sendOrchestratorMessage(text);
+          }}
+          onOpenThread={(id) => {
+            setRightVisible(true);
+            setOpenThreadId(id);
+          }}
+          onTriggerDecision={(messageId) =>
+            void daemonApi.triggerDecision(messageId)
+          }
+        />
+      )}
+
+      {showRightPane && (
         <ThreadsRail
           threads={threads}
+          threadStreams={threadStreams}
           watched={watched}
+          goals={goals}
+          schedules={schedules}
+          memory={memory}
+          traces={traces}
+          runtime={runtime}
           availableClis={availableClis}
+          models={models}
           remote={remote}
           openThreadId={openThreadId}
+          onRefreshModels={refreshModels}
           onOpenThread={(id) => setOpenThreadId(id)}
           onCloseThread={() => setOpenThreadId(null)}
           onCreateThread={() => {
             void daemonApi.createThread().then((t) => setOpenThreadId(t.id));
           }}
+          onCancelThread={(id) => void daemonApi.cancelThread(id)}
+          onCancelQueuedThreadMessage={(threadId, id) =>
+            void daemonApi.cancelQueuedThreadMessage(threadId, id)
+          }
           onSendThreadMessage={(id, text, override) =>
             void daemonApi.sendThreadMessage(id, text, override)
           }
@@ -205,6 +339,37 @@ export function App() {
               `Revisa el estado actual de ${label}`,
             );
           }}
+          onCreateGoal={async (input) => {
+            await daemonApi.createGoal(input);
+          }}
+          onUpdateGoal={async (id, patch) => {
+            await daemonApi.updateGoal(id, patch);
+          }}
+          onDeleteGoal={async (id) => {
+            await daemonApi.deleteGoal(id);
+          }}
+          onRunGoal={async (id) => {
+            await daemonApi.runGoal(id);
+          }}
+          onCreateSchedule={async (input) => {
+            await daemonApi.createSchedule(input);
+          }}
+          onToggleSchedule={async (id, enabled) => {
+            await daemonApi.updateSchedule(id, { enabled });
+          }}
+          onDeleteSchedule={async (id) => {
+            await daemonApi.deleteSchedule(id);
+          }}
+          onRunSchedule={async (id) => {
+            await daemonApi.runSchedule(id);
+          }}
+          onSaveMemory={async (name, content) => {
+            await daemonApi.saveMemoryFile(name, content);
+          }}
+          onRunDreaming={async () => {
+            const res = await daemonApi.runDreaming();
+            return res.summary;
+          }}
           onHidePanel={() => setRightVisible(false)}
         />
       )}
@@ -212,9 +377,12 @@ export function App() {
       {settingsOpen && (
         <SettingsModal
           config={config}
+          models={models}
+          runtime={runtime}
           remote={remote}
           onClose={() => setSettingsOpen(false)}
           onUpdateConfig={(patch) => void updateConfig(patch)}
+          onRefreshModels={refreshModels}
           onRotateToken={() =>
             void daemonApi.rotateToken().then((res) => {
               setConfig(res.config);

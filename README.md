@@ -1,6 +1,6 @@
 # Agente Proactivo
 
-App de escritorio para **Windows** (**Tauri v2 + Bun**) con un único bot orquestador esférico animado que vigila tus repositorios y Pull Requests de GitHub vía `gh`, delega tareas a CLIs locales (`claude`, `codex`, `gemini`, `opencode`) en hilos paralelos y expone una API HTTP + WebSocket preparada para conectarse desde Android vía **Tailscale**.
+App de escritorio para **Windows** (**Tauri v2 + Bun**) con un único bot orquestador esférico animado que vigila tus repositorios y Pull Requests de GitHub vía `gh`, delega tareas a CLIs locales (`claude`, `codex`, `agy`, `opencode`) en hilos paralelos (con descubrimiento dinámico de modelos disponibles desde cada CLI) y expone una API HTTP + WebSocket preparada para conectarse desde Android vía **Tailscale**.
 
 ## Arquitectura
 
@@ -22,7 +22,7 @@ agente-proactivo/
 1. [Bun](https://bun.sh/) (`bun --version`)
 2. [Rust](https://rustup.rs/) + MSVC Build Tools (solo para compilar Tauri v2 en Windows)
 3. [GitHub CLI (`gh`)](https://cli.github.com/) autenticado con `gh auth login`
-4. Al menos una CLI de IA instalada en tu `PATH`: `claude` (Claude Code), `codex`, `gemini` o `opencode`
+4. Al menos una CLI de IA instalada en tu `PATH`: `claude` (Claude Code), `codex`, `agy` (Antigravity CLI) u `opencode`
 
 ## Cómo correrlo en local
 

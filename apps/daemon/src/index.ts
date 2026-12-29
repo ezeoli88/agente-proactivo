@@ -2,8 +2,13 @@ import type { ServerWebSocket } from "bun";
 import { buildRemoteAccessInfo, loadRuntimeConfig } from "./config";
 import { Store } from "./db";
 import { EventHub } from "./events";
+import { GitHubIdentityService } from "./github/identity";
 import { GitHubPoller } from "./github/poller";
+import { DreamingEngine } from "./memory/dreaming";
+import { MemoryStore } from "./memory/store";
 import { Orchestrator } from "./orchestrator";
+import { ModelRegistry } from "./runner/models";
+import { AgentScheduler } from "./runtime/scheduler";
 import {
   authorizeRemoteRequest,
   createHttpApp,
@@ -16,15 +21,70 @@ interface WsClientData {
 
 const runtime = loadRuntimeConfig();
 const store = new Store(runtime.dbPath);
+const recovered = store.recoverInterruptedRuns();
+if (recovered.recoveredThreads > 0 || recovered.recoveredTraces > 0) {
+  console.log(
+    `[daemon] Recuperación durable: ${recovered.recoveredThreads} hilos y ${recovered.recoveredTraces} trazas interrumpidas marcadas.`,
+  );
+}
+
 const events = new EventHub();
-const orchestrator = new Orchestrator(store, events, runtime);
+const memory = new MemoryStore(runtime.memoryDir);
+const models = new ModelRegistry({
+  demoMode: runtime.demoMode,
+  onUpdated: (catalogs) => {
+    const reconciled = store.reconcileConfigWithCatalogs(catalogs);
+    if (reconciled) {
+      events.emit({ type: "config.updated", data: reconciled });
+    }
+    events.emit({ type: "models.updated", data: catalogs });
+  },
+});
+store.reconcileConfigWithCatalogs(models.getCatalogs());
+
+const orchestrator = new Orchestrator(store, events, runtime, models, memory);
+const github = new GitHubIdentityService({ demoMode: runtime.demoMode });
+const dreaming = new DreamingEngine(
+  store,
+  memory,
+  events,
+  runtime,
+  models,
+  () => orchestrator.emitRuntimeState(),
+);
 const poller = new GitHubPoller(
   store,
   (change) => orchestrator.handleGitHubChange(change),
   () => events.emit({ type: "watched.updated", data: store.listWatched() }),
 );
+const scheduler = new AgentScheduler(store, {
+  onScheduleDue: (sch) => orchestrator.handleScheduleExecution(sch),
+  onGoalDue: (goal) => orchestrator.handleGoalReview(goal, "goal"),
+  onSchedulesUpdated: () =>
+    events.emit({ type: "schedules.updated", data: store.listSchedules() }),
+  onGoalsUpdated: () =>
+    events.emit({ type: "goals.updated", data: store.listGoals() }),
+});
+orchestrator.attachServices({
+  dreaming,
+  github,
+  onScanGitHub: async () => {
+    await poller.scanAll();
+  },
+});
 
-const deps = { store, events, orchestrator, poller, runtime };
+const deps = {
+  store,
+  events,
+  orchestrator,
+  poller,
+  github,
+  models,
+  memory,
+  dreaming,
+  scheduler,
+  runtime,
+};
 const app = createHttpApp(deps);
 
 const wsClients = new Set<ServerWebSocket<WsClientData>>();
@@ -40,8 +100,6 @@ events.subscribe((event) => {
   }
 });
 
-// Bind on 0.0.0.0 so both 127.0.0.1 and Tailscale IP (when enabled) are reachable;
-// authorizeRemoteRequest strictly enforces loopback-only unless Tailscale + Bearer token are enabled.
 const server = Bun.serve<WsClientData>({
   port: runtime.port,
   hostname: "0.0.0.0",
@@ -68,7 +126,6 @@ const server = Bun.serve<WsClientData>({
       return new Response("WebSocket upgrade failed", { status: 400 });
     }
 
-    // Pass actual client IP into Hono auth middleware
     const forwarded = new Headers(req.headers);
     forwarded.set("x-agente-remote-ip", remoteIp);
     const wrappedReq = new Request(req, { headers: forwarded });
@@ -96,8 +153,26 @@ const server = Bun.serve<WsClientData>({
 });
 
 poller.start();
+scheduler.start();
+void github.getProfile().then((p) => {
+  if (p.authenticated && p.login) {
+    console.log(
+      `[daemon] GitHub CLI detectado: ${p.login} (${p.repos.filter((r) => !r.isArchived).length} repos activos)`,
+    );
+  }
+});
+void models.refreshAll().then((catalogs) => {
+  const summary = Object.values(catalogs)
+    .map((c) => `${c.provider}:${c.models.length}(${c.source})`)
+    .join(" · ");
+  console.log(`[daemon] Modelos detectados: ${summary}`);
+});
 
-const remote = buildRemoteAccessInfo(store.getConfig(), runtime.port);
+const remote = buildRemoteAccessInfo(
+  store.getConfig(),
+  runtime.port,
+  runtime.apkPath,
+);
 console.log(`[daemon] ${store.getConfig().name} escuchando en ${remote.localUrl}`);
 if (remote.tailscaleUrl) {
   console.log(
@@ -109,6 +184,7 @@ if (runtime.demoMode) {
 }
 
 process.on("SIGINT", () => {
+  scheduler.stop();
   poller.stop();
   server.stop();
   store.close();

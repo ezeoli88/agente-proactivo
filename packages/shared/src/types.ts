@@ -8,9 +8,32 @@ export type BotMood =
 
 export type SphereFinish = "obsidiana" | "porcelana" | "grafito" | "aurora";
 
-export type ProviderId = "claude" | "codex" | "gemini" | "opencode";
+export type ProviderId = "claude" | "codex" | "agy" | "opencode";
 
-export type EffortLevel = "low" | "medium" | "high" | "max";
+export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+
+export type SurfaceId = "desktop" | "web" | "android" | "system";
+
+export interface ModelOption {
+  id: string;
+  label: string;
+  hint?: string;
+  supportedEfforts: EffortLevel[];
+  defaultEffort?: EffortLevel;
+  /** Optional per-effort CLI model slug override (e.g. agy variant slugs) */
+  effortModelIds?: Partial<Record<EffortLevel, string>>;
+}
+
+export interface ProviderModelCatalog {
+  provider: ProviderId;
+  models: ModelOption[];
+  defaultModel: string;
+  source: "live" | "cache" | "fallback";
+  updatedAt: string;
+  error?: string;
+}
+
+export type ModelCatalogMap = Record<ProviderId, ProviderModelCatalog>;
 
 export interface BotConfig {
   name: string;
@@ -19,7 +42,13 @@ export interface BotConfig {
   provider: ProviderId;
   model: string;
   effort: EffortLevel;
+  threadUseMainModel: boolean;
+  threadProvider: ProviderId;
+  threadModel: string;
+  threadEffort: EffortLevel;
   pollIntervalMs: number;
+  maxConcurrentThreads: number;
+  dailyBudgetUsd: number; // 0 = unlimited
   tailscaleEnabled: boolean;
   remoteToken: string;
 }
@@ -31,6 +60,11 @@ export interface RemoteAccessInfo {
   tailscaleUrl: string | null;
   wsUrl: string | null;
   token: string;
+  mobileInstallUrl: string | null;
+  pairDeepLink: string | null;
+  apkAvailable: boolean;
+  apkSizeBytes: number | null;
+  apkUpdatedAt: string | null;
 }
 
 export type WatchHealth = "ok" | "warn" | "err" | "unknown";
@@ -48,7 +82,7 @@ export interface WatchedTarget {
   createdAt: string;
 }
 
-export type ThreadStatus = "running" | "approval" | "done" | "error";
+export type ThreadStatus = "running" | "approval" | "done" | "error" | "cancelled";
 
 export interface ThreadStep {
   id: string;
@@ -74,6 +108,7 @@ export interface ThreadChatEntry {
 export interface AgentThread {
   id: string;
   sessionId: string | null;
+  goalId: string | null;
   title: string;
   repo: string | null;
   prNumber: number | null;
@@ -100,14 +135,183 @@ export interface DecisionCard {
   payload?: Record<string, unknown>;
 }
 
+export interface OrchestratorActionResult {
+  action: string;
+  ok: boolean;
+  label: string;
+  detail?: string;
+}
+
+export interface MobileInstallCard {
+  tailscaleEnabled: boolean;
+  tailscaleUrl: string | null;
+  mobileInstallUrl: string | null;
+  pairDeepLink: string | null;
+  apkAvailable: boolean;
+  apkSizeBytes: number | null;
+  building?: boolean;
+}
+
+export interface GitHubRepoSummary {
+  nameWithOwner: string;
+  name: string;
+  isPrivate: boolean;
+  isArchived: boolean;
+  pushedAt: string | null;
+}
+
+export interface GitHubProfile {
+  authenticated: boolean;
+  login: string | null;
+  name: string | null;
+  repos: GitHubRepoSummary[];
+  refreshedAt: string | null;
+}
+
 export interface OrchestratorMessage {
   id: string;
   role: "user" | "bot";
   text: string;
   followUpText?: string;
   threadId?: string;
+  goalId?: string;
+  surface?: SurfaceId;
   decisionCard?: DecisionCard;
+  actions?: OrchestratorActionResult[];
+  mobileCard?: MobileInstallCard;
   createdAt: string;
+}
+
+// ==================== BLOCK 2: MEMORY & DREAMING ====================
+
+export type MemoryFileName =
+  | "AGENTS.md"
+  | "projects.md"
+  | "preferences.md"
+  | "feedback.md";
+
+export interface MemoryFile {
+  name: MemoryFileName;
+  title: string;
+  description: string;
+  content: string;
+  updatedAt: string;
+}
+
+export interface MemorySignal {
+  id: string;
+  kind: "approval" | "rejection" | "thread_outcome" | "goal_update" | "user_note";
+  summary: string;
+  detail: string;
+  processed: boolean;
+  createdAt: string;
+}
+
+// ==================== BLOCK 3: SCHEDULES ====================
+
+export type ScheduleKind = "cron" | "once";
+export type ScheduleOrigin = "user" | "agent" | "system";
+export type ScheduleAction = "orchestrator_prompt" | "dreaming" | "github_scan";
+
+export interface AgentSchedule {
+  id: string;
+  title: string;
+  kind: ScheduleKind;
+  action: ScheduleAction;
+  prompt: string;
+  cronExpr: string | null; // 5-field cron (min hour dom mon dow) for kind="cron"
+  nextRunAt: string | null; // ISO timestamp
+  enabled: boolean;
+  createdBy: ScheduleOrigin;
+  goalId: string | null;
+  lastRunAt: string | null;
+  lastStatus: "ok" | "error" | null;
+  createdAt: string;
+}
+
+// ==================== BLOCK 4: GOALS ====================
+
+export type GoalStatus = "active" | "paused" | "completed";
+
+export interface AgentGoal {
+  id: string;
+  title: string;
+  description: string;
+  successCriteria: string;
+  repo: string | null;
+  status: GoalStatus;
+  progressNote: string;
+  cadenceMinutes: number; // 0 = manual/event-driven
+  lastCheckedAt: string | null;
+  nextCheckAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// ==================== BLOCK 5: OBSERVABILITY & RUNTIME ====================
+
+export type TraceKind =
+  | "orchestrator"
+  | "thread"
+  | "goal_review"
+  | "schedule"
+  | "dreaming"
+  | "approval";
+
+export type TraceTrigger =
+  | "user"
+  | "github"
+  | "schedule"
+  | "subagent"
+  | "goal"
+  | "manual";
+
+export type TraceStatus =
+  | "running"
+  | "ok"
+  | "error"
+  | "cancelled"
+  | "interrupted";
+
+export interface RunTrace {
+  id: string;
+  kind: TraceKind;
+  trigger: TraceTrigger;
+  surface: SurfaceId;
+  provider: ProviderId | null;
+  model: string | null;
+  effort: EffortLevel | null;
+  threadId: string | null;
+  goalId: string | null;
+  scheduleId: string | null;
+  status: TraceStatus;
+  durationMs: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  costUsd: number | null;
+  summary: string;
+  error: string | null;
+  createdAt: string;
+  finishedAt: string | null;
+}
+
+export interface QueuedMessageItem {
+  id: string;
+  text: string;
+  createdAt: string;
+}
+
+export interface RuntimeState {
+  orchestratorBusy: boolean;
+  orchestratorQueueLength: number;
+  queuedOrchestratorMessages: QueuedMessageItem[];
+  activeThreadIds: string[];
+  queuedThreadCounts: Record<string, number>;
+  queuedThreadMessages: Record<string, QueuedMessageItem[]>;
+  dreamingActive: boolean;
+  pendingMemorySignals: number;
+  lastDreamAt: string | null;
+  todayCostUsd: number;
 }
 
 export interface DaemonSnapshot {
@@ -115,7 +319,13 @@ export interface DaemonSnapshot {
   mood: BotMood;
   remote: RemoteAccessInfo;
   availableClis: Record<string, boolean>;
+  models: ModelCatalogMap;
+  runtime: RuntimeState;
   watched: WatchedTarget[];
+  goals: AgentGoal[];
+  schedules: AgentSchedule[];
+  memory: MemoryFile[];
+  traces: RunTrace[];
   messages: OrchestratorMessage[];
   threads: AgentThread[];
 }
@@ -125,9 +335,17 @@ export type DaemonEvent =
   | { type: "config.updated"; data: BotConfig }
   | { type: "remote.updated"; data: RemoteAccessInfo }
   | { type: "mood.changed"; data: { mood: BotMood } }
+  | { type: "models.updated"; data: ModelCatalogMap }
+  | { type: "runtime.updated"; data: RuntimeState }
   | { type: "watched.updated"; data: WatchedTarget[] }
+  | { type: "goals.updated"; data: AgentGoal[] }
+  | { type: "schedules.updated"; data: AgentSchedule[] }
+  | { type: "memory.updated"; data: MemoryFile[] }
+  | { type: "trace.updated"; data: RunTrace }
   | { type: "orchestrator.message"; data: OrchestratorMessage }
   | { type: "orchestrator.message.updated"; data: OrchestratorMessage }
+  | { type: "orchestrator.stream"; data: { text: string; done: boolean } }
   | { type: "thread.created"; data: AgentThread }
   | { type: "thread.updated"; data: AgentThread }
+  | { type: "thread.stream"; data: { threadId: string; text: string; done: boolean } }
   | { type: "notification"; data: { title: string; body: string; threadId?: string } };

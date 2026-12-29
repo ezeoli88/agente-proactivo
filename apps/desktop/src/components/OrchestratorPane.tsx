@@ -4,26 +4,36 @@ import type {
   BotConfig,
   BotMood,
   EffortLevel,
+  ModelCatalogMap,
   OrchestratorMessage,
   ProviderId,
+  RuntimeState,
 } from "@agente-proactivo/shared";
+import { isAndroidApp, openAndroidPairingScreen } from "../lib/androidBridge";
+import { MiniSphereThinking } from "./MiniSphereThinking";
 import { PickerStrip } from "./PickerStrip";
+import { QrCodeSvg } from "./QrCodeSvg";
 import { RichText } from "./RichText";
 import { SphereBot } from "./SphereBot";
 import { StatusIcon } from "./StatusIcon";
+import { StreamingText } from "./StreamingText";
 
 interface OrchestratorPaneProps {
   config: BotConfig;
   mood: BotMood;
   connected: boolean;
+  models: ModelCatalogMap;
+  runtime: RuntimeState;
+  streamingText: string;
   messages: OrchestratorMessage[];
   threads: AgentThread[];
   onRename: (name: string) => void;
-  onSetMood: (mood: BotMood) => void;
-  onTogglePause: () => void;
-  onSimulate: () => void;
+  onKillSwitch: () => void;
+  onResumeRuntime: () => void;
+  onCancelQueuedMessage: (queueId: string) => void;
   onOpenSettings: () => void;
   onToggleRightPanel: () => void;
+  onRefreshModels: () => Promise<void>;
   onChangeDefaults: (next: {
     provider: ProviderId;
     model: string;
@@ -34,27 +44,22 @@ interface OrchestratorPaneProps {
   onTriggerDecision: (messageId: string) => void;
 }
 
-const MOOD_OPTIONS: Array<{ id: BotMood; label: string }> = [
-  { id: "idle", label: "Reposo" },
-  { id: "thinking", label: "Pensando" },
-  { id: "spawning", label: "Lanzando" },
-  { id: "alert", label: "Aviso" },
-  { id: "success", label: "Listo" },
-  { id: "paused", label: "En pausa" },
-];
-
 export function OrchestratorPane({
   config,
   mood,
   connected,
+  models,
+  runtime,
+  streamingText,
   messages,
   threads,
   onRename,
-  onSetMood,
-  onTogglePause,
-  onSimulate,
+  onKillSwitch,
+  onResumeRuntime,
+  onCancelQueuedMessage,
   onOpenSettings,
   onToggleRightPanel,
+  onRefreshModels,
   onChangeDefaults,
   onSendMessage,
   onOpenThread,
@@ -63,10 +68,22 @@ export function OrchestratorPane({
   const [input, setInput] = useState("");
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState(config.name);
-  const [menuOpen, setMenuOpen] = useState(false);
+  const [copiedCardId, setCopiedCardId] = useState<string | null>(null);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const menuRef = useRef<HTMLDivElement | null>(null);
+  const streamContentRef = useRef<HTMLDivElement | null>(null);
+  const wasStreamingRef = useRef(false);
+  const streamedMessageIdsRef = useRef<Set<string>>(new Set());
+
+  if (streamingText.length > 0) {
+    wasStreamingRef.current = true;
+  } else if (wasStreamingRef.current) {
+    const last = messages[messages.length - 1];
+    if (last?.role === "bot") {
+      streamedMessageIdsRef.current.add(last.id);
+    }
+    wasStreamingRef.current = false;
+  }
 
   useEffect(() => {
     setDraftName(config.name);
@@ -75,17 +92,28 @@ export function OrchestratorPane({
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages]);
+  }, [messages, streamingText, runtime.orchestratorBusy]);
 
+  // Keep scrolling smoothly as animated StreamingText reveals new lines
   useEffect(() => {
-    const onDocClick = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setMenuOpen(false);
+    const contentEl = streamContentRef.current;
+    if (!contentEl || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      const scroller = scrollRef.current;
+      if (!scroller) return;
+      const distFromBottom =
+        scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+      if (distFromBottom < 140) {
+        scroller.scrollTop = scroller.scrollHeight;
       }
-    };
-    document.addEventListener("mousedown", onDocClick);
-    return () => document.removeEventListener("mousedown", onDocClick);
+    });
+    ro.observe(contentEl);
+    return () => ro.disconnect();
   }, []);
+
+  const anyActive =
+    runtime.orchestratorBusy || runtime.activeThreadIds.length > 0;
+  const queuedMessages = runtime.queuedOrchestratorMessages ?? [];
 
   const commitName = () => {
     const trimmed = draftName.trim();
@@ -109,133 +137,8 @@ export function OrchestratorPane({
     <main className="center-pane">
       {/* Floating top overlay: sphere + frosted editable name pill glide over scrolling chat */}
       <div className="top-float-mist">
-        {/* Top-Left Circular Menu */}
-        <div ref={menuRef} style={{ position: "relative", pointerEvents: "auto" }}>
-          <button
-            type="button"
-            className="float-circle-btn"
-            title="Estados del bot y acciones rápidas"
-            onClick={() => setMenuOpen((v) => !v)}
-          >
-            <svg
-              width="16"
-              height="16"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.9"
-              strokeLinecap="round"
-            >
-              <line x1="5" y1="9" x2="19" y2="9" />
-              <line x1="5" y1="15" x2="14" y2="15" />
-            </svg>
-          </button>
-
-          {menuOpen && (
-            <div
-              className="popover-surface"
-              style={{
-                position: "absolute",
-                left: 0,
-                top: 44,
-                width: 224,
-                padding: 8,
-                zIndex: 40,
-                display: "flex",
-                flexDirection: "column",
-                gap: 8,
-              }}
-            >
-              <div
-                style={{
-                  padding: "4px 8px 0",
-                  fontSize: 12,
-                  fontWeight: 500,
-                  color: "var(--ink-3)",
-                }}
-              >
-                Estado de la esfera
-              </div>
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "1fr 1fr",
-                  gap: 4,
-                }}
-              >
-                {MOOD_OPTIONS.map((opt) => {
-                  const active = mood === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      className="btn-ghost"
-                      style={{
-                        textAlign: "left",
-                        fontSize: 12,
-                        padding: "6px 10px",
-                        color: active ? "var(--ink-1)" : "var(--ink-2)",
-                        background: active ? "var(--bg-active)" : "transparent",
-                        fontWeight: active ? 500 : 400,
-                      }}
-                      onClick={() => {
-                        onSetMood(opt.id);
-                        setMenuOpen(false);
-                      }}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div
-                style={{
-                  borderTop: "1px solid var(--hairline)",
-                  paddingTop: 6,
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 2,
-                }}
-              >
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  style={{
-                    textAlign: "left",
-                    fontSize: 12,
-                    padding: "6px 10px",
-                    color: "var(--ink-1)",
-                  }}
-                  onClick={() => {
-                    onSimulate();
-                    setMenuOpen(false);
-                  }}
-                >
-                  Simular evento PR
-                </button>
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  style={{
-                    textAlign: "left",
-                    fontSize: 12,
-                    padding: "6px 10px",
-                  }}
-                  onClick={() => {
-                    onTogglePause();
-                    setMenuOpen(false);
-                  }}
-                >
-                  {config.paused ? "Reanudar monitoreo" : "Pausar monitoreo"}
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-
         {/* Top-Center Floating Sphere + Frosted Editable Name Pill */}
-        <div className="float-center-bot">
+        <div className="float-center-bot" style={{ gridColumn: 2 }}>
           <SphereBot mood={mood} finish={config.finish} />
 
           <div className="name-pill-wrap">
@@ -269,7 +172,69 @@ export function OrchestratorPane({
         </div>
 
         {/* Top-Right Circular Controls */}
-        <div style={{ display: "flex", alignItems: "center", gap: 6, pointerEvents: "auto" }}>
+        <div
+          style={{
+            gridColumn: 3,
+            justifySelf: "end",
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            pointerEvents: "auto",
+          }}
+        >
+          {config.paused ? (
+            <button
+              type="button"
+              className="float-circle-btn is-paused"
+              title="Reanudar monitoreo, objetivos y schedules"
+              onClick={onResumeRuntime}
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="currentColor"
+              >
+                <polygon points="7 5 19 12 7 19 7 5" />
+              </svg>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={`float-circle-btn${anyActive ? " is-danger" : ""}`}
+              title={
+                anyActive
+                  ? "Kill switch: detener corridas activas y pausar todo"
+                  : "Pausar monitoreo, objetivos y schedules"
+              }
+              onClick={onKillSwitch}
+            >
+              {anyActive ? (
+                <svg
+                  width="13"
+                  height="13"
+                  viewBox="0 0 24 24"
+                  fill="currentColor"
+                >
+                  <rect x="6" y="6" width="12" height="12" rx="2" />
+                </svg>
+              ) : (
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.9"
+                  strokeLinecap="round"
+                >
+                  <line x1="9" y1="6" x2="9" y2="18" />
+                  <line x1="15" y1="6" x2="15" y2="18" />
+                </svg>
+              )}
+            </button>
+          )}
+
           <button
             type="button"
             className="float-circle-btn"
@@ -316,7 +281,7 @@ export function OrchestratorPane({
 
       {/* Scrollable Editorial Chat Stream */}
       <div ref={scrollRef} className="orch-scroll">
-        <div className="orch-stream">
+        <div ref={streamContentRef} className="orch-stream">
           {messages.map((m) => {
             if (m.role === "user") {
               return (
@@ -329,16 +294,115 @@ export function OrchestratorPane({
             const linkedThread = m.threadId
               ? threads.find((t) => t.id === m.threadId)
               : undefined;
+            const skipEnterAnim = streamedMessageIdsRef.current.has(m.id);
 
             return (
               <div
                 key={m.id}
-                className="msg-enter"
+                className={skipEnterAnim ? undefined : "msg-enter"}
                 style={{ display: "flex", flexDirection: "column", gap: 10 }}
               >
-                <p className="prose-text">
+                <div className="prose-text">
                   <RichText text={m.text} />
-                </p>
+                </div>
+
+                {m.actions && m.actions.length > 0 && (
+                  <div className="action-chips">
+                    {m.actions.map((act, idx) => (
+                      <span
+                        key={`${m.id}-act-${idx}`}
+                        className={`action-chip${act.ok ? "" : " is-err"}`}
+                        title={act.detail || act.action}
+                      >
+                        <span className="action-chip-mark">
+                          {act.ok ? "✓" : "✕"}
+                        </span>
+                        <span>{act.label}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {m.mobileCard && (
+                  <div className="soft-surface mobile-inline-card">
+                    <div className="mobile-inline-head">
+                      <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-1)" }}>
+                        App Android · Tailscale
+                      </span>
+                      <span
+                        className="mono"
+                        style={{
+                          fontSize: 11,
+                          color: m.mobileCard.apkAvailable
+                            ? "var(--sig-ok)"
+                            : "var(--sig-warn)",
+                        }}
+                      >
+                        {m.mobileCard.apkAvailable
+                          ? `APK listo${m.mobileCard.apkSizeBytes ? ` · ${(m.mobileCard.apkSizeBytes / (1024 * 1024)).toFixed(1)} MB` : ""}`
+                          : m.mobileCard.building
+                            ? "Compilando APK..."
+                            : "APK sin compilar"}
+                      </span>
+                    </div>
+
+                    {m.mobileCard.mobileInstallUrl ? (
+                      <div className="mobile-inline-body">
+                        {!isAndroidApp() && (
+                          <QrCodeSvg
+                            value={m.mobileCard.mobileInstallUrl}
+                            size={144}
+                            alt="QR para instalar app Android"
+                          />
+                        )}
+                        <div className="mobile-inline-meta">
+                          <div style={{ fontSize: 12.5, color: "var(--ink-2)", lineHeight: 1.45 }}>
+                            Escanea con tu Android, descarga e instala el APK y toca{" "}
+                            <strong>Abrir</strong>: entra conectado directo.
+                          </div>
+                          {m.mobileCard.tailscaleUrl && (
+                            <div
+                              className="mono"
+                              style={{ fontSize: 11, color: "var(--ink-3)", wordBreak: "break-all" }}
+                            >
+                              {m.mobileCard.tailscaleUrl}
+                            </div>
+                          )}
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 2 }}>
+                            <a
+                              href={m.mobileCard.mobileInstallUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="btn-primary"
+                              style={{ padding: "5px 11px", fontSize: 12, textDecoration: "none" }}
+                            >
+                              Abrir descarga
+                            </a>
+                            <button
+                              type="button"
+                              className="btn-outline"
+                              style={{ padding: "5px 10px", fontSize: 12 }}
+                              onClick={() => {
+                                void navigator.clipboard
+                                  .writeText(m.mobileCard!.mobileInstallUrl!)
+                                  .then(() => {
+                                    setCopiedCardId(m.id);
+                                    setTimeout(() => setCopiedCardId(null), 1800);
+                                  });
+                              }}
+                            >
+                              {copiedCardId === m.id ? "Copiado ✓" : "Copiar enlace"}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-2)" }}>
+                        Activa Tailscale en esta PC (IP 100.x) para generar el QR de descarga.
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {linkedThread && (
                   <div>
@@ -384,9 +448,9 @@ export function OrchestratorPane({
                 )}
 
                 {m.followUpText && (
-                  <p className="prose-text">
+                  <div className="prose-text">
                     <RichText text={m.followUpText} />
-                  </p>
+                  </div>
                 )}
 
                 {m.decisionCard && (
@@ -413,16 +477,15 @@ export function OrchestratorPane({
                       )}
                     </div>
 
-                    <p
+                    <div
                       style={{
-                        margin: 0,
                         fontSize: 13.5,
                         lineHeight: 1.45,
                         color: "var(--ink-1)",
                       }}
                     >
                       <RichText text={m.decisionCard.question} />
-                    </p>
+                    </div>
 
                     <button
                       type="button"
@@ -464,19 +527,66 @@ export function OrchestratorPane({
               </div>
             );
           })}
+
+          {(runtime.orchestratorBusy || streamingText) && (
+            <div
+              className="msg-enter"
+              style={{ display: "flex", flexDirection: "column", gap: 8 }}
+            >
+              {streamingText && (
+                <div className="prose-text">
+                  <StreamingText text={streamingText} />
+                </div>
+              )}
+              {runtime.orchestratorBusy && !streamingText && (
+                <MiniSphereThinking finish={config.finish} name={config.name} />
+              )}
+            </div>
+          )}
         </div>
       </div>
 
-      {/* Bottom Floating Pill Composer + Provider/Model/Effort */}
+      {/* Bottom Floating Pill Composer + Queued Tray + Provider/Model/Effort */}
       <div className="composer-dock">
         <div className="composer-inner">
+          {queuedMessages.length > 0 && (
+            <div className="queue-tray msg-enter">
+              <div className="queue-tray-head mono">
+                <span>En cola ({queuedMessages.length})</span>
+              </div>
+              {queuedMessages.map((q) => (
+                <div key={q.id} className="queue-tray-item">
+                  <span className="queue-tray-text">{q.text}</span>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    title="Quitar de la cola"
+                    style={{
+                      padding: "2px 6px",
+                      fontSize: 11,
+                      color: "var(--ink-3)",
+                      flexShrink: 0,
+                    }}
+                    onClick={() => onCancelQueuedMessage(q.id)}
+                  >
+                    ✕
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
           <form onSubmit={handleSubmit} className="composer-box composer-pill">
             <input
               type="text"
               className="composer-input"
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder={`Envía un mensaje a ${config.name}...`}
+              placeholder={
+                runtime.orchestratorBusy
+                  ? `Encolar siguiente mensaje para ${config.name}...`
+                  : `Envía un mensaje a ${config.name}...`
+              }
             />
             <button
               type="submit"
@@ -503,29 +613,62 @@ export function OrchestratorPane({
             style={{
               display: "flex",
               alignItems: "center",
-              justifyContent: "space-between",
+              justifyContent:
+                !connected ||
+                config.paused ||
+                (queuedMessages.length === 0 && runtime.orchestratorQueueLength > 0)
+                  ? "space-between"
+                  : "flex-end",
               padding: "0 8px",
               gap: 8,
             }}
           >
-            <span
-              className="mono"
-              style={{
-                fontSize: 12,
-                color: connected ? "var(--ink-3)" : "var(--sig-warn)",
-              }}
-            >
-              {connected
-                ? config.tailscaleEnabled
-                  ? "bun :3742 · tailscale"
-                  : "bun :3742 · local"
-                : "reconectando daemon..."}
-            </span>
+            {(!connected ||
+              config.paused ||
+              (queuedMessages.length === 0 && runtime.orchestratorQueueLength > 0)) && (
+              <span
+                className="mono"
+                style={{
+                  fontSize: 12,
+                  color: !connected || config.paused ? "var(--sig-warn)" : "var(--ink-3)",
+                }}
+              >
+                {!connected ? (
+                  <>
+                    reconectando daemon...
+                    {isAndroidApp() && (
+                      <>
+                        {" · "}
+                        <button
+                          type="button"
+                          onClick={() => openAndroidPairingScreen()}
+                          style={{
+                            background: "none",
+                            border: 0,
+                            padding: 0,
+                            color: "inherit",
+                            textDecoration: "underline",
+                            cursor: "pointer",
+                            font: "inherit",
+                          }}
+                        >
+                          re-vincular
+                        </button>
+                      </>
+                    )}
+                  </>
+                ) : config.paused
+                  ? "pausado (kill switch)"
+                  : `tareas en cola: ${runtime.orchestratorQueueLength}`}
+              </span>
+            )}
 
             <PickerStrip
               provider={config.provider}
               model={config.model}
               effort={config.effort}
+              catalogs={models}
+              onRefreshModels={onRefreshModels}
               onChange={onChangeDefaults}
             />
           </div>

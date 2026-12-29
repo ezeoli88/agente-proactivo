@@ -1,6 +1,7 @@
 export interface CommandOptions {
   cwd?: string;
   env?: Record<string, string | undefined>;
+  stdin?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
   maxOutputBytes?: number;
@@ -51,10 +52,20 @@ export async function runCommand(
   const proc = Bun.spawn(cmd, {
     cwd: options.cwd,
     env: options.env ? { ...process.env, ...options.env } : process.env,
+    stdin: options.stdin !== undefined ? "pipe" : "ignore",
     stdout: "pipe",
     stderr: "pipe",
     windowsHide: true,
   });
+
+  if (options.stdin !== undefined && proc.stdin && typeof proc.stdin !== "number") {
+    try {
+      proc.stdin.write(options.stdin);
+      void proc.stdin.end();
+    } catch {
+      // ignore closed pipe
+    }
+  }
 
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -111,10 +122,20 @@ export async function streamCommandLines(
   const proc = Bun.spawn(cmd, {
     cwd: options.cwd,
     env: options.env ? { ...process.env, ...options.env } : process.env,
+    stdin: options.stdin !== undefined ? "pipe" : "ignore",
     stdout: "pipe",
     stderr: "pipe",
     windowsHide: true,
   });
+
+  if (options.stdin !== undefined && proc.stdin && typeof proc.stdin !== "number") {
+    try {
+      proc.stdin.write(options.stdin);
+      void proc.stdin.end();
+    } catch {
+      // ignore closed pipe
+    }
+  }
 
   let timedOut = false;
   const timer = setTimeout(() => {

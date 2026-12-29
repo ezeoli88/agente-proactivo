@@ -1,21 +1,50 @@
 import type {
+  AgentGoal,
+  AgentSchedule,
   AgentThread,
   BotConfig,
-  BotMood,
   DaemonEvent,
   DaemonSnapshot,
   EffortLevel,
+  GoalStatus,
+  MemoryFile,
+  MemoryFileName,
+  ModelCatalogMap,
   OrchestratorMessage,
   ProviderId,
   RemoteAccessInfo,
+  RuntimeState,
+  ScheduleAction,
+  ScheduleKind,
+  SurfaceId,
   WatchedTarget,
 } from "@agente-proactivo/shared";
+
+import {
+  getAndroidPairingConfig,
+  isAndroidApp,
+  saveAndroidPairingConfig,
+} from "./androidBridge";
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:3742";
 const STORAGE_URL_KEY = "agente_proactivo_daemon_url";
 const STORAGE_TOKEN_KEY = "agente_proactivo_remote_token";
 
+function detectClientSurface(): SurfaceId {
+  if (isAndroidApp()) {
+    return "android";
+  }
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    return "desktop";
+  }
+  return "web";
+}
+
 export function getDaemonConnection(): { baseUrl: string; token: string } {
+  const androidCfg = getAndroidPairingConfig();
+  if (androidCfg?.url) {
+    return { baseUrl: androidCfg.url, token: androidCfg.token };
+  }
   const baseUrl =
     (typeof localStorage !== "undefined" &&
       localStorage.getItem(STORAGE_URL_KEY)) ||
@@ -28,12 +57,13 @@ export function getDaemonConnection(): { baseUrl: string; token: string } {
 }
 
 export function setDaemonConnection(baseUrl: string, token: string): void {
-  if (typeof localStorage === "undefined") return;
-  localStorage.setItem(
-    STORAGE_URL_KEY,
-    baseUrl.trim().replace(/\/+$/, "") || DEFAULT_BASE_URL,
-  );
-  localStorage.setItem(STORAGE_TOKEN_KEY, token.trim());
+  const cleanUrl = baseUrl.trim().replace(/\/+$/, "") || DEFAULT_BASE_URL;
+  const cleanToken = token.trim();
+  if (typeof localStorage !== "undefined") {
+    localStorage.setItem(STORAGE_URL_KEY, cleanUrl);
+    localStorage.setItem(STORAGE_TOKEN_KEY, cleanToken);
+  }
+  saveAndroidPairingConfig(cleanUrl, cleanToken);
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -42,6 +72,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (!headers.has("Content-Type") && init?.body) {
     headers.set("Content-Type", "application/json");
   }
+  headers.set("X-Agente-Surface", detectClientSurface());
   if (token) {
     headers.set("Authorization", `Bearer ${token}`);
   }
@@ -49,7 +80,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${baseUrl}${path}`, { ...init, headers });
   if (!res.ok) {
     const body = await res.text().catch(() => "");
-    throw new Error(body || `HTTP ${res.status}`);
+    let message = body || `HTTP ${res.status}`;
+    try {
+      const parsed = JSON.parse(body) as { error?: string };
+      if (parsed?.error) message = parsed.error;
+    } catch {
+      // plain text error
+    }
+    throw new Error(message);
   }
   return (await res.json()) as T;
 }
@@ -69,12 +107,127 @@ export const daemonApi = {
       { method: "POST" },
     ),
 
-  setMood: (mood: BotMood) =>
-    request<{ mood: BotMood }>("/api/mood", {
+  refreshModels: () =>
+    request<{ models: ModelCatalogMap; config: BotConfig }>(
+      "/api/models/refresh",
+      { method: "POST" },
+    ),
+
+  killSwitch: () =>
+    request<{
+      cancelledThreads: number;
+      droppedQueued: number;
+      config: BotConfig;
+    }>("/api/runtime/kill-switch", { method: "POST" }),
+
+  resumeRuntime: () =>
+    request<{ config: BotConfig; runtime: RuntimeState }>("/api/runtime/resume", {
       method: "POST",
-      body: JSON.stringify({ mood }),
     }),
 
+  cancelQueuedOrchestratorMessage: (id: string) =>
+    request<{ ok: boolean; runtime: RuntimeState }>(
+      `/api/runtime/queue/orchestrator/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    ),
+
+  cancelQueuedThreadMessage: (threadId: string, id: string) =>
+    request<{ ok: boolean; runtime: RuntimeState }>(
+      `/api/runtime/queue/threads/${encodeURIComponent(threadId)}/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    ),
+
+  // Goals
+  createGoal: (input: {
+    title: string;
+    description?: string;
+    successCriteria?: string;
+    repo?: string | null;
+    cadenceMinutes?: number;
+  }) =>
+    request<AgentGoal>("/api/goals", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
+  updateGoal: (
+    id: string,
+    patch: Partial<{
+      title: string;
+      description: string;
+      successCriteria: string;
+      repo: string | null;
+      status: GoalStatus;
+      progressNote: string;
+      cadenceMinutes: number;
+    }>,
+  ) =>
+    request<AgentGoal>(`/api/goals/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+
+  deleteGoal: (id: string) =>
+    request<{ ok: boolean }>(`/api/goals/${id}`, { method: "DELETE" }),
+
+  runGoal: (id: string) =>
+    request<{ ok: boolean; goal: AgentGoal }>(`/api/goals/${id}/run`, {
+      method: "POST",
+    }),
+
+  // Schedules
+  createSchedule: (input: {
+    title: string;
+    kind?: ScheduleKind;
+    action?: ScheduleAction;
+    prompt?: string;
+    cronExpr?: string | null;
+    runAt?: string | null;
+    goalId?: string | null;
+  }) =>
+    request<AgentSchedule>("/api/schedules", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
+  updateSchedule: (
+    id: string,
+    patch: Partial<{
+      title: string;
+      prompt: string;
+      cronExpr: string | null;
+      enabled: boolean;
+    }>,
+  ) =>
+    request<AgentSchedule>(`/api/schedules/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+
+  deleteSchedule: (id: string) =>
+    request<{ ok: boolean }>(`/api/schedules/${id}`, { method: "DELETE" }),
+
+  runSchedule: (id: string) =>
+    request<AgentSchedule>(`/api/schedules/${id}/run`, { method: "POST" }),
+
+  // Memory & Dreaming
+  saveMemoryFile: (name: MemoryFileName, content: string) =>
+    request<MemoryFile>(`/api/memory/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      body: JSON.stringify({ content }),
+    }),
+
+  runDreaming: () =>
+    request<{
+      updatedFiles: MemoryFileName[];
+      processedSignals: number;
+      skipped: boolean;
+      summary: string;
+      memory: MemoryFile[];
+      runtime: RuntimeState;
+    }>("/api/memory/dream", { method: "POST" }),
+
+  // Watched repos/PRs
   addWatched: (spec: string, localPath?: string) =>
     request<WatchedTarget>("/api/watched", {
       method: "POST",
@@ -90,11 +243,15 @@ export const daemonApi = {
       { method: "POST" },
     ),
 
+  // Orchestrator
   sendOrchestratorMessage: (text: string) =>
     request<{
-      userMessage: OrchestratorMessage;
-      ackMessage: OrchestratorMessage;
-      thread: AgentThread;
+      queued: boolean;
+      queueId: string | null;
+      userMessage: OrchestratorMessage | null;
+      replyMessage: OrchestratorMessage | null;
+      thread: AgentThread | null;
+      threads: AgentThread[];
     }>("/api/orchestrator/messages", {
       method: "POST",
       body: JSON.stringify({ text }),
@@ -105,13 +262,11 @@ export const daemonApi = {
       method: "POST",
     }),
 
-  simulateProactiveEvent: () =>
-    request<{ ok: boolean }>("/api/orchestrator/simulate", { method: "POST" }),
-
-  createThread: (title?: string) =>
+  // Threads
+  createThread: (title?: string, goalId?: string | null) =>
     request<AgentThread>("/api/threads", {
       method: "POST",
-      body: JSON.stringify({ title }),
+      body: JSON.stringify({ title, goalId }),
     }),
 
   updateThread: (
@@ -120,7 +275,7 @@ export const daemonApi = {
       provider: ProviderId;
       model: string;
       effort: EffortLevel;
-      status: "running" | "done";
+      status: "running" | "done" | "cancelled";
       title: string;
     }>,
   ) =>
@@ -138,6 +293,9 @@ export const daemonApi = {
       method: "POST",
       body: JSON.stringify({ text, ...override }),
     }),
+
+  cancelThread: (id: string) =>
+    request<AgentThread>(`/api/threads/${id}/cancel`, { method: "POST" }),
 
   approveThread: (id: string) =>
     request<AgentThread>(`/api/threads/${id}/approve`, { method: "POST" }),
@@ -157,7 +315,10 @@ export function connectDaemonStream(
   const open = () => {
     if (closed) return;
     const { baseUrl, token } = getDaemonConnection();
-    const wsUrl = baseUrl.replace(/^http/, "ws") + "/ws" + (token ? `?token=${encodeURIComponent(token)}` : "");
+    const wsUrl =
+      baseUrl.replace(/^http/, "ws") +
+      "/ws" +
+      (token ? `?token=${encodeURIComponent(token)}` : "");
 
     try {
       ws = new WebSocket(wsUrl);

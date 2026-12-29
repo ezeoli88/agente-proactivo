@@ -1,11 +1,17 @@
+import { notifyAndroid } from "./androidBridge";
+
 /**
- * Dispatches a native Windows Toast notification via Tauri v2 when running
- * inside the desktop app, falling back cleanly to browser Notifications in web dev mode.
+ * Dispatches a native Android notification, Windows Toast via Tauri v2,
+ * or browser Notification fallback in web dev mode.
  */
 export async function sendDesktopNotification(
   title: string,
   body: string,
 ): Promise<void> {
+  if (notifyAndroid(title, body)) {
+    return;
+  }
+
   const isTauri =
     typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
