@@ -849,12 +849,16 @@ export function BrandedDecisionCard({
   const brand = inferDecisionBrand(card);
   const payload = card.payload ?? {};
 
+  const gmailFrom = typeof payload.from === "string" ? payload.from.trim() : "";
   const gmailTo = typeof payload.to === "string" ? payload.to.trim() : "";
   const gmailSubject =
     typeof payload.subject === "string" ? payload.subject.trim() : "";
   const gmailBody = typeof payload.body === "string" ? payload.body.trim() : "";
+  const gmailReason =
+    typeof payload.reason === "string" ? payload.reason.trim() : "";
   const hasGmailPreview =
-    brand === "gmail" && Boolean(gmailTo || gmailSubject || gmailBody);
+    brand === "gmail" &&
+    Boolean(gmailFrom || gmailTo || gmailSubject || gmailBody);
 
   const calTitle =
     (typeof payload.title === "string" && payload.title.trim()) ||
@@ -875,15 +879,20 @@ export function BrandedDecisionCard({
   const statusBadge = card.executing
     ? { label: "Ejecutando…", cls: "is-warn" }
     : card.rejected
-      ? { label: "Cancelado", cls: "" }
+      ? {
+          label: card.actionType === "add_task" ? "Ignorado" : "Cancelado",
+          cls: "",
+        }
       : card.resultStatus === "ok"
         ? {
             label:
-              brand === "calendar"
-                ? "Agendado ✓"
-                : brand === "gmail"
-                  ? "Enviado ✓"
-                  : "Listo ✓",
+              card.actionType === "add_task"
+                ? "En Inbox ✓"
+                : brand === "calendar"
+                  ? "Agendado ✓"
+                  : brand === "gmail"
+                    ? "Enviado ✓"
+                    : "Listo ✓",
             cls: "is-ok",
           }
         : card.resultStatus === "error"
@@ -945,6 +954,12 @@ export function BrandedDecisionCard({
 
       {hasGmailPreview ? (
         <div className="decision-preview-box">
+          {gmailFrom && (
+            <div className="rich-meta-row">
+              <span className="rich-meta-key">De</span>
+              <span className="rich-meta-val">{gmailFrom}</span>
+            </div>
+          )}
           {gmailTo && (
             <div className="rich-meta-row">
               <span className="rich-meta-key">Para</span>
@@ -957,6 +972,12 @@ export function BrandedDecisionCard({
               <span className="rich-meta-val" style={{ fontWeight: 600 }}>
                 {gmailSubject}
               </span>
+            </div>
+          )}
+          {gmailReason && (
+            <div className="decision-reason-pill">
+              <SparkIcon size={12} />
+              <span>{gmailReason}</span>
             </div>
           )}
           {gmailBody && (

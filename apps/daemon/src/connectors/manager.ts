@@ -36,6 +36,7 @@ export class ConnectorManager {
   private refreshingMcp = new Map<string, Promise<McpServerState | null>>();
   private onCalendarAlert?: (alert: CalendarAlert) => Promise<void> | void;
   private onGmailAlert?: (alert: GmailAlert) => Promise<void> | void;
+  private getUserContext?: () => string;
 
   constructor(
     private readonly store: Store,
@@ -46,9 +47,11 @@ export class ConnectorManager {
   attachHandlers(handlers: {
     onCalendarAlert?: (alert: CalendarAlert) => Promise<void> | void;
     onGmailAlert?: (alert: GmailAlert) => Promise<void> | void;
+    getUserContext?: () => string;
   }): void {
     this.onCalendarAlert = handlers.onCalendarAlert;
     this.onGmailAlert = handlers.onGmailAlert;
+    this.getUserContext = handlers.getUserContext;
   }
 
   start(): void {
@@ -213,6 +216,7 @@ export class ConnectorManager {
       const res = await syncGmail(conn, {
         demoMode: this.runtime.demoMode,
         cwd: this.runtime.orchestratorDir,
+        userContext: this.getUserContext?.(),
       });
       if (this.store.isClosed()) return null;
       this.store.setConnectorSnapshot("gmail", {
@@ -606,7 +610,8 @@ export class ConnectorManager {
         ]
           .filter(Boolean)
           .join(",");
-        return `[${m.id}] ${m.from}: "${m.subject}"${tags ? ` (${tags})` : ""}`;
+        const why = m.reason ? ` — ${m.reason}` : "";
+        return `[${m.id}] ${m.from}: "${m.subject}"${tags ? ` (${tags})` : ""}${why}`;
       });
       lines.push(
         `Gmail (${ctx.gmail.unreadCount} sin leer): ${topMails.join("; ")}`,

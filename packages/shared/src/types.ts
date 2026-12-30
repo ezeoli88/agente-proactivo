@@ -475,6 +475,7 @@ export interface GmailMessageSummary {
   unread: boolean;
   important: boolean;
   needsReply: boolean;
+  reason?: string | null;
 }
 
 export interface PersonalContextSnapshot {

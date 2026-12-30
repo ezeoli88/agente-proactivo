@@ -131,6 +131,10 @@ function normalizeGmailMessages(raw: unknown): GmailMessageSummary[] {
       unread: obj.unread !== false,
       important: Boolean(obj.important),
       needsReply: Boolean(obj.needsReply),
+      reason:
+        typeof obj.reason === "string" && obj.reason.trim()
+          ? obj.reason.trim().slice(0, 160)
+          : null,
     });
   }
   return out;
@@ -322,11 +326,40 @@ export async function syncGoogleCalendar(
   };
 }
 
+export function buildGmailTriagePrompt(
+  query: string,
+  userContext?: string | null,
+): string {
+  const ctxBlock = userContext?.trim()
+    ? [
+        "[Perfil, memoria, objetivos y feedback del usuario]",
+        userContext.trim().slice(0, 2_800),
+        "",
+        "Criterios personalizados de importancia:",
+        "- Usa esta memoria y objetivos para decidir qué correos son realmente importantes para ESTE usuario (`important: true`) y cuáles esperan respuesta (`needsReply: true`).",
+        "- Respeta estrictamente el historial `GMAIL IGNORADO` en feedback.md: si el usuario ya ignoró ese tipo de remitente o alerta (ej. alertas genéricas/newsletters) y no es urgente ni relevante para sus objetivos actuales, márcalo `important: false`.",
+        "- Prioriza correos de personas/clientes/proyectos mencionados en su memoria, turnos médicos, bancos/facturas/vencimientos, o alertas directamente ligadas a sus objetivos activos (`GMAIL ÚTIL`).",
+        "- Para cada correo con `important: true` o `needsReply: true`, completa `reason` con una frase corta en español (máx. 12 palabras) explicando por qué le importa según su contexto; para los demás deja `reason: null`.",
+      ]
+    : [
+        "Marca `important: true` si es un correo humano, personal, turno, factura, vencimiento, banco o prueba del usuario; marca `needsReply: true` si esperan respuesta, y explica el motivo breve en `reason` (o `null` si no aplica).",
+      ];
+
+  return [
+    `Ejecuta \`gmail readonly read "${query}" --max 12\` (o \`gmail readonly search "${query}" --max 12\`) en modo solo lectura para listar los correos recientes del usuario.`,
+    "Incluye TODOS los correos devueltos por la búsqueda en `messages`.",
+    ...ctxBlock,
+    "NO envíes ni modifiques nada. Responde ÚNICAMENTE con un objeto JSON válido con este esquema exacto:",
+    '{"account":"email de la cuenta si aparece o null","unreadCount":0,"messages":[{"id":"string","threadId":null,"from":"Nombre <mail>","subject":"string","snippet":"resumen corto","date":"ISO-8601","unread":true,"important":false,"needsReply":false,"reason":null}]}',
+  ].join("\n");
+}
+
 export async function syncGmail(
   connector: ConnectorState,
   opts: {
     demoMode?: boolean;
     cwd?: string;
+    userContext?: string | null;
   } = {},
 ): Promise<{
   messages: GmailMessageSummary[];
@@ -350,6 +383,7 @@ export async function syncGmail(
         unread: true,
         important: true,
         needsReply: false,
+        reason: "Turno médico confirmado para esta semana",
       },
       {
         id: "demo_mail_2",
@@ -361,6 +395,7 @@ export async function syncGmail(
         unread: true,
         important: true,
         needsReply: true,
+        reason: "Cliente esperando confirmación para la entrega",
       },
     ];
     return {
@@ -370,12 +405,7 @@ export async function syncGmail(
     };
   }
 
-  const prompt = [
-    `Ejecuta \`gmail readonly read "${query}" --max 12\` (o \`gmail readonly search "${query}" --max 12\`) en modo solo lectura para listar los correos recientes del usuario.`,
-    "Incluye TODOS los correos devueltos por la búsqueda en `messages`. Marca `important: true` si es un correo humano, personal, turno, factura, vencimiento, banco o prueba del usuario; marca `needsReply: true` si esperan respuesta.",
-    "NO envíes ni modifiques nada. Responde ÚNICAMENTE con un objeto JSON válido con este esquema exacto:",
-    '{"account":"email de la cuenta si aparece o null","unreadCount":0,"messages":[{"id":"string","threadId":null,"from":"Nombre <mail>","subject":"string","snippet":"resumen corto","date":"ISO-8601","unread":true,"important":false,"needsReply":false}]}',
-  ].join("\n");
+  const prompt = buildGmailTriagePrompt(query, opts.userContext);
 
   const run = await runAgyBridgePrompt({
     prompt,

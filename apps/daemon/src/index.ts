@@ -49,6 +49,7 @@ const connectors = new ConnectorManager(store, events, runtime);
 connectors.attachHandlers({
   onCalendarAlert: (alert) => orchestrator.handleCalendarAlert(alert),
   onGmailAlert: (alert) => orchestrator.handleGmailAlert(alert),
+  getUserContext: () => orchestrator.buildPersonalTriageContext(),
 });
 const dreaming = new DreamingEngine(
   store,

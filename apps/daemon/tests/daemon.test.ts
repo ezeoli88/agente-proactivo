@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isTailscaleIpv4 } from "../src/config";
 import {
+  buildGmailTriagePrompt,
   checkCliEnvelopeErrors,
   detectCalendarAlerts,
   detectGmailAlerts,
@@ -1795,6 +1796,96 @@ describe("Personal Inbox, Life Domains, Personal Memory, Briefing & Approvals", 
         type: "widget",
         title: "Calculadora de cuotas",
       });
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("personalizes Gmail triage with user memory, learns from Ignorar/Inbox feedback, and updates connector sync interval", async () => {
+    const { app, store, memory, orchestrator, cleanup } = makeTestEnv();
+    try {
+      memory.writeFile(
+        "personal.md",
+        "# Personal\n- Buscando puestos de AI Engineer remoto.\n",
+      );
+      store.createGoal({
+        title: "Cerrar entrevistas de AI Engineer",
+        domain: "dev",
+      });
+
+      const triageCtx = orchestrator.buildPersonalTriageContext();
+      expect(triageCtx).toContain("AI Engineer remoto");
+      expect(triageCtx).toContain("Cerrar entrevistas de AI Engineer");
+
+      const prompt = buildGmailTriagePrompt("is:unread", triageCtx);
+      expect(prompt).toContain("Perfil, memoria, objetivos y feedback");
+      expect(prompt).toContain("GMAIL IGNORADO");
+      expect(prompt).toContain('"reason":null');
+
+      // 1. Trigger a personalized Gmail alert and dismiss ("Ignorar") -> recorded in feedback.md
+      await orchestrator.handleGmailAlert({
+        dedupKey: "gmail:m_promo",
+        summary: "Correo destacado",
+        message: {
+          id: "m_promo",
+          threadId: "t_promo",
+          from: "LinkedIn <alerts@linkedin.com>",
+          subject: "Ofertas semanales",
+          snippet: "Resumen genérico",
+          date: new Date().toISOString(),
+          unread: true,
+          important: true,
+          needsReply: false,
+          reason: "Alerta laboral de LinkedIn",
+        },
+      });
+      const msgs1 = store.listOrchestratorMessages();
+      const alertMsg1 = msgs1[msgs1.length - 1];
+      expect(alertMsg1.decisionCard?.brand).toBe("gmail");
+      expect(alertMsg1.decisionCard?.payload?.reason).toBe(
+        "Alerta laboral de LinkedIn",
+      );
+      await orchestrator.rejectDecision(alertMsg1.id);
+      expect(memory.readFile("feedback.md").content).toContain(
+        "GMAIL IGNORADO: LinkedIn <alerts@linkedin.com>",
+      );
+
+      // 2. Accept a useful Gmail alert ("Agregar al Inbox") -> resolves in-place & logs GMAIL ÚTIL
+      await orchestrator.handleGmailAlert({
+        dedupKey: "gmail:m_useful",
+        summary: "Correo que espera respuesta",
+        message: {
+          id: "m_useful",
+          threadId: "t_useful",
+          from: "Recruiter <recruiter@startup.ai>",
+          subject: "Entrevista técnica AI Engineer",
+          snippet: "¿Podés el jueves a las 15hs?",
+          date: new Date().toISOString(),
+          unread: true,
+          important: true,
+          needsReply: true,
+          reason: "Entrevista alineada con tu búsqueda de AI Engineer",
+        },
+      });
+      const msgs2 = store.listOrchestratorMessages();
+      const alertMsg2 = msgs2[msgs2.length - 1];
+      await orchestrator.handleDecision(alertMsg2.id);
+      const updatedAlert2 = store
+        .listOrchestratorMessages()
+        .find((m) => m.id === alertMsg2.id);
+      expect(updatedAlert2?.decisionCard?.resultStatus).toBe("ok");
+      expect(memory.readFile("feedback.md").content).toContain(
+        "GMAIL ÚTIL: Recruiter <recruiter@startup.ai>",
+      );
+
+      // 3. Connector syncIntervalMs is configurable via PATCH /api/connectors/gmail
+      const patchRes = await app.request("/api/connectors/gmail", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ syncIntervalMs: 900_000 }),
+      });
+      expect(patchRes.status).toBe(200);
+      expect(store.getConnector("gmail")?.syncIntervalMs).toBe(900_000);
     } finally {
       cleanup();
     }

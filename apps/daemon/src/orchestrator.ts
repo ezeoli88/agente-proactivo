@@ -3027,17 +3027,72 @@ export class Orchestrator {
     });
   }
 
+  /**
+   * Builds a compact personal profile digest (memory + feedback + active goals +
+   * open Inbox tasks) used by background Gmail triage to decide whether each
+   * email is relevant to this specific user.
+   */
+  buildPersonalTriageContext(): string {
+    const sections: string[] = [];
+    if (this.memory) {
+      const files: MemoryFileName[] = [
+        "personal.md",
+        "preferences.md",
+        "projects.md",
+        "routines.md",
+        "feedback.md",
+      ];
+      for (const name of files) {
+        const content = this.memory.readFile(name).content.trim();
+        if (!content) continue;
+        // Keep the tail of feedback.md (most recent preferences/rejections)
+        const snippet =
+          name === "feedback.md" && content.length > 700
+            ? `…\n${content.slice(-700)}`
+            : content.slice(0, 600);
+        sections.push(`[${name}]\n${snippet}`);
+      }
+    }
+
+    const activeGoals = this.store
+      .listGoals()
+      .filter((g) => g.status === "active")
+      .slice(0, 6);
+    if (activeGoals.length > 0) {
+      sections.push(
+        `[Objetivos activos]\n${activeGoals.map((g) => `- [${g.domain}] ${g.title}`).join("\n")}`,
+      );
+    }
+
+    const openTasks = this.store
+      .listTasks()
+      .filter((t) => t.status === "open")
+      .slice(0, 8);
+    if (openTasks.length > 0) {
+      sections.push(
+        `[Inbox abierto]\n${openTasks.map((t) => `- [${t.domain}] ${t.title}`).join("\n")}`,
+      );
+    }
+
+    return sections.join("\n\n").slice(0, 2_800);
+  }
+
   async handleGmailAlert(alert: GmailAlert): Promise<void> {
     const cfg = this.store.getConfig();
     this.setMood("alert", 4000);
     const m = alert.message;
     const msg = this.store.addOrchestratorMessage({
       role: "bot",
-      text: `${alert.summary}\n\n> ${m.snippet}`,
+      text: m.reason
+        ? `Correo importante detectado en tu Gmail: **${m.reason}**.`
+        : alert.summary,
       surface: "system",
       decisionCard: {
-        threadTitle: "Gmail · Seguimiento rápido",
-        question: "¿Querés que lo agregue a tu Inbox de pendientes?",
+        brand: "gmail",
+        threadTitle: m.needsReply
+          ? "Gmail · Espera respuesta"
+          : "Gmail · Correo relevante",
+        question: "¿Querés agregarlo a tu Inbox o ignorar este tipo de correos?",
         optionLabel: "Agregar al Inbox",
         rejectLabel: "Ignorar",
         detailLines: [`De: ${m.from}`, `Asunto: ${m.subject}`],
@@ -3045,6 +3100,10 @@ export class Orchestrator {
         rejected: false,
         actionType: "add_task",
         payload: {
+          from: m.from,
+          subject: m.subject,
+          body: m.snippet,
+          reason: m.reason ?? null,
           title: m.needsReply ? `Responder mail: ${m.subject}` : m.subject,
           notes: `De: ${m.from}\n${m.snippet}`,
           domain: "personal",
@@ -3055,7 +3114,10 @@ export class Orchestrator {
       },
     });
     this.events.emit({ type: "orchestrator.message", data: msg });
-    this.emitNotification(`${cfg.name} · Gmail`, `${m.from}: ${m.subject}`, {
+    const notifBody = m.reason
+      ? `${m.subject} — ${m.reason}`
+      : `${m.from}: ${m.subject}`;
+    this.emitNotification(`${cfg.name} · Gmail`, notifBody, {
       kind: "gmail",
     });
   }
@@ -3289,11 +3351,50 @@ export class Orchestrator {
           sourceRef,
         });
       this.events.emit({ type: "tasks.updated", data: this.store.listTasks() });
-      const ack = this.store.addOrchestratorMessage({
-        role: "bot",
-        text: `Agregado a tu Inbox: **${task.title}**.`,
+      const resolvedTaskMsg = this.store.markDecisionResolved(messageId, {
+        chosen: true,
+        rejected: false,
+        executing: false,
+        resultStatus: "ok",
+        resultSummary: `Agregado al Inbox: ${task.title}`,
       });
-      this.events.emit({ type: "orchestrator.message", data: ack });
+      if (resolvedTaskMsg) {
+        this.events.emit({
+          type: "orchestrator.message.updated",
+          data: resolvedTaskMsg,
+        });
+      }
+      if (card.payload.source === "gmail") {
+        const from =
+          typeof card.payload.from === "string" && card.payload.from.trim()
+            ? card.payload.from.trim()
+            : "remitente";
+        const subject =
+          typeof card.payload.subject === "string" && card.payload.subject.trim()
+            ? card.payload.subject.trim()
+            : task.title;
+        this.store.addMemorySignal({
+          kind: "approval",
+          summary: `Alerta de Gmail útil (${from}: "${subject}")`,
+          detail: "Usuario agregó el correo al Inbox",
+        });
+        this.memory?.appendLine(
+          "feedback.md",
+          `- [${new Date().toISOString().slice(0, 16)}] GMAIL ÚTIL: ${from} — "${subject}" (sí alertar correos similares)`,
+        );
+        if (this.memory) {
+          this.events.emit({
+            type: "memory.updated",
+            data: this.memory.listFiles(),
+          });
+        }
+      } else {
+        const ack = this.store.addOrchestratorMessage({
+          role: "bot",
+          text: `Agregado a tu Inbox: **${task.title}**.`,
+        });
+        this.events.emit({ type: "orchestrator.message", data: ack });
+      }
     } else if (card.actionType === "create_draft" && card.payload && this.connectors) {
       this.activityLabel = "Guardando borrador en Gmail…";
       this.setMood("spawning");
@@ -3418,6 +3519,33 @@ export class Orchestrator {
       typeof card.payload?.threadId === "string"
     ) {
       this.rejectThread(card.payload.threadId);
+    } else if (
+      card.actionType === "add_task" &&
+      card.payload?.source === "gmail"
+    ) {
+      const from =
+        typeof card.payload.from === "string" && card.payload.from.trim()
+          ? card.payload.from.trim()
+          : "remitente";
+      const subject =
+        typeof card.payload.subject === "string" && card.payload.subject.trim()
+          ? card.payload.subject.trim()
+          : String(card.payload.title ?? "correo");
+      this.store.addMemorySignal({
+        kind: "rejection",
+        summary: `Usuario ignoró alerta de Gmail (${from}: "${subject}")`,
+        detail: "Reducir alertas futuras de este tipo de correos",
+      });
+      this.memory?.appendLine(
+        "feedback.md",
+        `- [${new Date().toISOString().slice(0, 16)}] GMAIL IGNORADO: ${from} — "${subject}" (no alertar correos similares salvo urgencia)`,
+      );
+      if (this.memory) {
+        this.events.emit({
+          type: "memory.updated",
+          data: this.memory.listFiles(),
+        });
+      }
     }
     return updated;
   }

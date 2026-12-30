@@ -109,6 +109,7 @@ interface ThreadsRailProps {
     patch: Partial<{
       enabled: boolean;
       transport: ConnectorTransport;
+      syncIntervalMs: number;
       config: Partial<ConnectorConfig>;
     }>,
   ) => Promise<void>;
@@ -2039,9 +2040,33 @@ export function ThreadsRail({
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {c.summary}
                     </span>
-                    <span className="domain-pill mono" style={{ flexShrink: 0 }}>
-                      agy
-                    </span>
+                    <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                      <select
+                        value={c.syncIntervalMs}
+                        title="Frecuencia de revisión automática"
+                        aria-label={`Frecuencia de revisión de ${c.name}`}
+                        onChange={(e) =>
+                          void onUpdateConnector(c.id, {
+                            syncIntervalMs: Number(e.target.value),
+                          })
+                        }
+                        className="mono"
+                        style={{
+                          fontSize: 10.5,
+                          padding: "1px 5px",
+                          borderRadius: 6,
+                          border: "1px solid var(--hairline)",
+                          background: "var(--bg-soft)",
+                          color: "var(--ink-2)",
+                        }}
+                      >
+                        <option value={900_000}>15m</option>
+                        <option value={1_800_000}>30m</option>
+                        <option value={3_600_000}>1h</option>
+                        <option value={7_200_000}>2h</option>
+                      </select>
+                      <span className="domain-pill mono">agy</span>
+                    </div>
                   </div>
 
                   {c.id === "gmail" && (
@@ -2182,6 +2207,11 @@ export function ThreadsRail({
                       {m.from}
                       {m.needsReply ? " · responder" : ""}
                     </span>
+                    {m.reason && (
+                      <span style={{ fontSize: 11, color: "var(--ink-2)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", width: "100%" }}>
+                        {m.reason}
+                      </span>
+                    )}
                   </button>
                 ))}
               </div>
