@@ -775,6 +775,14 @@ export function createHttpApp(deps: ServerDeps): Hono {
     return c.json({ discovered });
   });
 
+  app.post("/api/mcp/sync-agy", async (c) => {
+    if (!deps.connectors) {
+      return c.json({ error: "MCP Bridge no disponible" }, 503);
+    }
+    const servers = await deps.connectors.syncAgyMcpServers();
+    return c.json({ servers });
+  });
+
   app.post("/api/mcp/import", async (c) => {
     const body = (await c.req.json()) as {
       name?: string;

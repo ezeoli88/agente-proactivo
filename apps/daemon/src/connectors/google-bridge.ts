@@ -2,14 +2,11 @@ import type {
   CalendarConflict,
   CalendarEventSummary,
   ConnectorState,
-  ConnectorTransport,
   GmailMessageSummary,
-  McpServerState,
   PendingActionKind,
 } from "@agente-proactivo/shared";
 import { runCommand } from "../runner/spawn";
-import { detectCalendarConflicts, parseIcsEvents } from "./ics-parser";
-import { invokeMcpServerTool } from "./mcp-client";
+import { detectCalendarConflicts } from "./ics-parser";
 
 export interface CalendarAlert {
   dedupKey: string;
@@ -139,41 +136,6 @@ function normalizeGmailMessages(raw: unknown): GmailMessageSummary[] {
   return out;
 }
 
-const CLAUDE_GMAIL_READ_TOOLS = [
-  "mcp__claude_ai_Gmail__search_threads",
-  "mcp__claude_ai_Gmail__get_thread",
-  "mcp__claude_ai_Gmail__get_message",
-  "mcp__claude_ai_Gmail__list_labels",
-].join(",");
-
-const CLAUDE_GCAL_READ_TOOLS = [
-  "mcp__claude_ai_Google_Calendar__list_calendars",
-  "mcp__claude_ai_Google_Calendar__list_events",
-  "mcp__claude_ai_Google_Calendar__search_events",
-  "mcp__claude_ai_Google_Calendar__get_event",
-].join(",");
-
-const CLAUDE_GMAIL_DRAFT_TOOLS = [
-  "mcp__claude_ai_Gmail__create_draft",
-  "mcp__claude_ai_Gmail__search_threads",
-  "mcp__claude_ai_Gmail__get_thread",
-].join(",");
-
-const CLAUDE_GMAIL_WRITE_TOOLS = [
-  "mcp__claude_ai_Gmail__send_message",
-  "mcp__claude_ai_Gmail__reply",
-  "mcp__claude_ai_Gmail__get_message",
-  "mcp__claude_ai_Gmail__get_thread",
-].join(",");
-
-const CLAUDE_GCAL_WRITE_TOOLS = [
-  "mcp__claude_ai_Google_Calendar__create_event",
-  "mcp__claude_ai_Google_Calendar__update_event",
-  "mcp__claude_ai_Google_Calendar__delete_event",
-  "mcp__claude_ai_Google_Calendar__list_events",
-  "mcp__claude_ai_Google_Calendar__get_event",
-].join(",");
-
 export function checkCliEnvelopeErrors(stdout: string): string | null {
   try {
     const top = JSON.parse(stdout.trim()) as Record<string, unknown>;
@@ -215,11 +177,9 @@ export function checkCliEnvelopeErrors(stdout: string): string | null {
   return null;
 }
 
-async function runProviderBridgePrompt(params: {
-  transport: ConnectorTransport;
+async function runAgyBridgePrompt(params: {
   prompt: string;
   readOnly: boolean;
-  claudeAllowedTools?: string;
   agyAllowRules?: string[];
   agyDenyRules?: string[];
   unattended?: boolean;
@@ -228,72 +188,32 @@ async function runProviderBridgePrompt(params: {
 }): Promise<{ ok: boolean; stdout: string; error?: string }> {
   const timeoutMs = params.timeoutMs ?? 90_000;
 
-  if (params.transport === "agy_plugin") {
-    if (!Bun.which("agy")) {
-      return { ok: false, stdout: "", error: "CLI `agy` no encontrada en PATH." };
-    }
-    const args = ["-p", params.prompt, "--output-format", "json"];
-    if (
-      (params.agyAllowRules && params.agyAllowRules.length > 0) ||
-      (params.agyDenyRules && params.agyDenyRules.length > 0)
-    ) {
-      const permissions: Record<string, string[]> = {};
-      if (params.agyAllowRules?.length) permissions.allow = params.agyAllowRules;
-      if (params.agyDenyRules?.length) permissions.deny = params.agyDenyRules;
-      args.push("--settings", JSON.stringify({ permissions }));
-    }
-    const res = await runCommand("agy", args, {
-      cwd: params.cwd,
-      timeoutMs,
-      env:
-        params.readOnly || params.unattended
-          ? { AGY_UNATTENDED: "1" }
-          : undefined,
-    });
-    if (res.exitCode !== 0) {
-      return {
-        ok: false,
-        stdout: res.stdout,
-        error: (res.stderr || res.stdout || `agy exit ${res.exitCode}`).slice(0, 280),
-      };
-    }
-    const envelopeErr = checkCliEnvelopeErrors(res.stdout);
-    if (envelopeErr) {
-      return { ok: false, stdout: res.stdout, error: envelopeErr };
-    }
-    return { ok: true, stdout: res.stdout };
+  if (!Bun.which("agy")) {
+    return { ok: false, stdout: "", error: "CLI `agy` no encontrada en PATH." };
   }
-
-  // Default: claude_mcp (uses authenticated claude.ai Google Calendar & Gmail MCPs)
-  if (!Bun.which("claude")) {
-    return {
-      ok: false,
-      stdout: "",
-      error: "CLI `claude` no encontrada en PATH (cambia el transporte a agy_plugin o ics).",
-    };
+  const args = ["-p", params.prompt, "--output-format", "json"];
+  if (
+    (params.agyAllowRules && params.agyAllowRules.length > 0) ||
+    (params.agyDenyRules && params.agyDenyRules.length > 0)
+  ) {
+    const permissions: Record<string, string[]> = {};
+    if (params.agyAllowRules?.length) permissions.allow = params.agyAllowRules;
+    if (params.agyDenyRules?.length) permissions.deny = params.agyDenyRules;
+    args.push("--settings", JSON.stringify({ permissions }));
   }
-  const args = [
-    "-p",
-    params.prompt,
-    "--output-format",
-    "json",
-    "--model",
-    "haiku",
-    "--disallowedTools",
-    "Bash,Edit,Write,NotebookEdit",
-  ];
-  if (params.claudeAllowedTools) {
-    args.push("--allowedTools", params.claudeAllowedTools);
-  }
-  const res = await runCommand("claude", args, {
+  const res = await runCommand("agy", args, {
     cwd: params.cwd,
     timeoutMs,
+    env:
+      params.readOnly || params.unattended
+        ? { AGY_UNATTENDED: "1" }
+        : undefined,
   });
   if (res.exitCode !== 0) {
     return {
       ok: false,
       stdout: res.stdout,
-      error: (res.stderr || res.stdout || `claude exit ${res.exitCode}`).slice(0, 280),
+      error: (res.stderr || res.stdout || `agy exit ${res.exitCode}`).slice(0, 280),
     };
   }
   const envelopeErr = checkCliEnvelopeErrors(res.stdout);
@@ -308,7 +228,6 @@ export async function syncGoogleCalendar(
   opts: {
     demoMode?: boolean;
     cwd?: string;
-    mcpServer?: McpServerState | null;
   } = {},
 ): Promise<{
   events: CalendarEventSummary[];
@@ -352,68 +271,20 @@ export async function syncGoogleCalendar(
     };
   }
 
-  // Zero-token ICS feed sync
-  if (connector.transport === "ics") {
-    const icsUrl = connector.config.icsUrl?.trim();
-    if (!icsUrl) {
-      throw new Error("Falta la URL .ics en la configuración de Google Calendar.");
-    }
-    const res = await fetch(icsUrl);
-    if (!res.ok) {
-      throw new Error(`No se pudo descargar el feed ICS (HTTP ${res.status}).`);
-    }
-    const text = await res.text();
-    const events = parseIcsEvents(text, { daysAhead: lookaheadDays });
-    const conflicts = detectCalendarConflicts(events);
-    return {
-      events,
-      conflicts,
-      summary:
-        events.length === 0
-          ? "sin eventos próximos"
-          : `${events.length} eventos (${lookaheadDays}d)${conflicts.length > 0 ? ` · ${conflicts.length} conflicto(s)` : ""}`,
-    };
-  }
-
-  // Direct MCP server sync (zero LLM tokens)
-  if (connector.transport === "mcp" && opts.mcpServer) {
-    const listTool = opts.mcpServer.tools.find((t) =>
-      /list.*event|events|today/i.test(t.name),
-    );
-    if (!listTool) {
-      throw new Error(
-        `El servidor MCP "${opts.mcpServer.name}" no expone una herramienta de listado de eventos.`,
-      );
-    }
-    const res = await invokeMcpServerTool(opts.mcpServer, listTool.name, {});
-    const parsed = extractJsonPayload<{ events?: unknown }>(res.text);
-    const events = normalizeCalendarEvents(parsed?.events ?? []);
-    const conflicts = detectCalendarConflicts(events);
-    return {
-      events,
-      conflicts,
-      summary: `${events.length} eventos vía MCP`,
-    };
-  }
-
   const now = new Date();
   const endDate = new Date(now.getTime() + lookaheadDays * 86_400_000);
   const startStr = now.toISOString();
   const endStr = endDate.toISOString();
 
   const prompt = [
-    connector.transport === "agy_plugin"
-      ? `Ejecuta \`gcalendar readonly events --start ${startStr} --end ${endStr} --max 40 --json\` para consultar los eventos del calendario principal del usuario.`
-      : `Usa \`mcp__claude_ai_Google_Calendar__list_events\` (y opcionalmente \`list_calendars\`) para listar los eventos del calendario principal del usuario entre ${startStr} y ${endStr} (máximo 40 eventos).`,
+    `Ejecuta \`gcalendar readonly events --start ${startStr} --end ${endStr} --max 40 --json\` para consultar los eventos del calendario principal del usuario.`,
     "NO modifiques nada. Responde ÚNICAMENTE con un objeto JSON válido con este esquema exacto (sin texto adicional):",
     '{"account":"email del calendario si aparece o null","events":[{"id":"string","title":"string","start":"ISO-8601","end":"ISO-8601","allDay":false,"location":null,"attendees":[],"meetLink":null,"calendarName":null}]}',
   ].join("\n");
 
-  const run = await runProviderBridgePrompt({
-    transport: connector.transport,
+  const run = await runAgyBridgePrompt({
     prompt,
     readOnly: true,
-    claudeAllowedTools: CLAUDE_GCAL_READ_TOOLS,
     agyAllowRules: [
       "command(regex:gcalendar --version)",
       "command(regex:gcalendar readonly .*)",
@@ -456,7 +327,6 @@ export async function syncGmail(
   opts: {
     demoMode?: boolean;
     cwd?: string;
-    mcpServer?: McpServerState | null;
   } = {},
 ): Promise<{
   messages: GmailMessageSummary[];
@@ -500,51 +370,16 @@ export async function syncGmail(
     };
   }
 
-  if (connector.transport === "mcp" && opts.mcpServer) {
-    const searchTool = opts.mcpServer.tools.find((t) =>
-      /search.*mail|list.*message|messages/i.test(t.name),
-    );
-    if (!searchTool) {
-      throw new Error(
-        `El servidor MCP "${opts.mcpServer.name}" no expone búsqueda de correos.`,
-      );
-    }
-    const res = await invokeMcpServerTool(opts.mcpServer, searchTool.name, {
-      query,
-      maxResults: 12,
-    });
-    const parsed = extractJsonPayload<{ messages?: unknown; unreadCount?: number }>(
-      res.text,
-    );
-    const messages = normalizeGmailMessages(parsed?.messages ?? []);
-    const unreadCount =
-      typeof parsed?.unreadCount === "number"
-        ? parsed.unreadCount
-        : messages.filter((m) => m.unread).length;
-    return {
-      messages,
-      unreadCount,
-      summary:
-        messages.length === 0
-          ? "sin correos pendientes"
-          : `${unreadCount} sin leer · ${messages.filter((m) => m.important || m.needsReply).length} clave`,
-    };
-  }
-
   const prompt = [
-    connector.transport === "agy_plugin"
-      ? `Ejecuta \`gmail readonly read "${query}" --max 12\` (o \`gmail readonly search "${query}" --max 12\`) en modo solo lectura para listar los correos recientes del usuario.`
-      : `Usa \`mcp__claude_ai_Gmail__search_threads\` con la consulta "${query}" (y \`get_thread\` si falta asunto/remitente/snippet) para listar los últimos 12 correos.`,
+    `Ejecuta \`gmail readonly read "${query}" --max 12\` (o \`gmail readonly search "${query}" --max 12\`) en modo solo lectura para listar los correos recientes del usuario.`,
     "Incluye TODOS los correos devueltos por la búsqueda en `messages`. Marca `important: true` si es un correo humano, personal, turno, factura, vencimiento, banco o prueba del usuario; marca `needsReply: true` si esperan respuesta.",
     "NO envíes ni modifiques nada. Responde ÚNICAMENTE con un objeto JSON válido con este esquema exacto:",
     '{"account":"email de la cuenta si aparece o null","unreadCount":0,"messages":[{"id":"string","threadId":null,"from":"Nombre <mail>","subject":"string","snippet":"resumen corto","date":"ISO-8601","unread":true,"important":false,"needsReply":false}]}',
   ].join("\n");
 
-  const run = await runProviderBridgePrompt({
-    transport: connector.transport,
+  const run = await runAgyBridgePrompt({
     prompt,
     readOnly: true,
-    claudeAllowedTools: CLAUDE_GMAIL_READ_TOOLS,
     agyAllowRules: [
       "command(regex:gmail --version)",
       "command(regex:gmail readonly .*)",
@@ -671,10 +506,9 @@ export async function executeGoogleAction(
   kind: PendingActionKind | "gmail_draft",
   payload: Record<string, unknown>,
   opts: {
-    transport: ConnectorTransport;
     demoMode?: boolean;
     cwd?: string;
-  },
+  } = {},
 ): Promise<{ ok: boolean; text: string }> {
   if (opts.demoMode) {
     return {
@@ -683,29 +517,17 @@ export async function executeGoogleAction(
     };
   }
 
-  const effectiveTransport: ConnectorTransport =
-    opts.transport === "ics" || opts.transport === "mcp"
-      ? Bun.which("claude")
-        ? "claude_mcp"
-        : "agy_plugin"
-      : opts.transport;
-
-  const isAgy = effectiveTransport === "agy_plugin";
   let prompt = "";
 
   if (kind === "gmail_draft") {
     prompt = [
-      isAgy
-        ? "Usa `gmail mutate create-draft` para crear SOLO un borrador (NO enviar el correo)."
-        : "Usa Gmail MCP para crear ÚNICAMENTE un borrador (draft, SIN enviarlo).",
+      "Usa `gmail mutate create-draft` para crear SOLO un borrador (NO enviar el correo).",
       `Datos: ${JSON.stringify(payload)}`,
       "Confirma brevemente en español el borrador creado y su ID.",
     ].join("\n");
   } else if (kind === "gmail_send" || kind === "gmail_reply") {
     prompt = [
-      isAgy
-        ? `El usuario aprobó explícitamente esta acción. Usa \`gmail mutate ${kind === "gmail_reply" ? "reply" : "send"}\` para ejecutarla.`
-        : `El usuario aprobó explícitamente esta acción. Usa Gmail MCP para ${kind === "gmail_reply" ? "responder" : "enviar"} el correo.`,
+      `El usuario aprobó explícitamente esta acción. Usa \`gmail mutate ${kind === "gmail_reply" ? "reply" : "send"}\` para ejecutarla.`,
       `Datos exactos aprobados: ${JSON.stringify(payload)}`,
       "Responde brevemente en español confirmando el envío.",
     ].join("\n");
@@ -721,22 +543,13 @@ export async function executeGoogleAction(
           ? "actualizar"
           : "eliminar";
     prompt = [
-      isAgy
-        ? `El usuario aprobó explícitamente esta acción. Usa \`gcalendar mutate\` para ${verb} el evento.`
-        : `El usuario aprobó explícitamente esta acción. Usa Google Calendar MCP para ${verb} el evento.`,
+      `El usuario aprobó explícitamente esta acción. Usa \`gcalendar mutate\` para ${verb} el evento.`,
       `Datos exactos aprobados: ${JSON.stringify(payload)}`,
       "Responde brevemente en español confirmando el resultado y el enlace si existe.",
     ].join("\n");
   } else {
     return { ok: false, text: `Acción no soportada: ${kind}` };
   }
-
-  const claudeAllowedTools =
-    kind === "gmail_draft"
-      ? CLAUDE_GMAIL_DRAFT_TOOLS
-      : kind === "gmail_send" || kind === "gmail_reply"
-        ? CLAUDE_GMAIL_WRITE_TOOLS
-        : CLAUDE_GCAL_WRITE_TOOLS;
 
   const agyAllowRules =
     kind === "gmail_draft"
@@ -757,12 +570,10 @@ export async function executeGoogleAction(
             "command(regex:gcalendar mutate .*)",
           ];
 
-  const res = await runProviderBridgePrompt({
-    transport: effectiveTransport,
+  const res = await runAgyBridgePrompt({
     prompt,
     readOnly: false,
     unattended: kind === "gmail_draft",
-    claudeAllowedTools,
     agyAllowRules,
     cwd: opts.cwd,
     timeoutMs: 90_000,

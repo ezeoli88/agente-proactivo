@@ -4,6 +4,9 @@ import type { BotMood, SphereFinish } from "@agente-proactivo/shared";
 interface SphereBotProps {
   mood: BotMood;
   finish: SphereFinish;
+  onActivate?: () => void;
+  menuOpen?: boolean;
+  name?: string;
 }
 
 interface FinishPalette {
@@ -75,7 +78,13 @@ const FINISHES: Record<SphereFinish, FinishPalette> = {
   },
 };
 
-export function SphereBot({ mood, finish }: SphereBotProps) {
+export function SphereBot({
+  mood,
+  finish,
+  onActivate,
+  menuOpen = false,
+  name,
+}: SphereBotProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const moodRef = useRef<BotMood>(mood);
   const finishRef = useRef<SphereFinish>(finish);
@@ -611,9 +620,19 @@ export function SphereBot({ mood, finish }: SphereBotProps) {
   return (
     <button
       type="button"
-      onClick={() => pokeRef.current()}
-      title="Haz clic para interactuar con la esfera"
-      className="bot-canvas-btn"
+      onClick={() => {
+        pokeRef.current();
+        onActivate?.();
+      }}
+      aria-expanded={menuOpen}
+      aria-haspopup="menu"
+      aria-label={name ? `Acciones de ${name}` : "Acciones del agente"}
+      title={
+        menuOpen
+          ? "Ocultar acciones"
+          : `Toca para ver acciones de ${name || "el agente"}`
+      }
+      className={`bot-canvas-btn${menuOpen ? " is-menu-open" : ""}`}
     >
       <canvas
         ref={canvasRef}

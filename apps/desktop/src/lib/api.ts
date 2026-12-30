@@ -293,6 +293,11 @@ export const daemonApi = {
       method: "POST",
     }),
 
+  syncAgyMcpServers: () =>
+    request<{ servers: McpServerState[] }>("/api/mcp/sync-agy", {
+      method: "POST",
+    }),
+
   importMcpServer: (entry: {
     name: string;
     transport: McpTransport;

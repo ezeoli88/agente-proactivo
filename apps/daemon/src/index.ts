@@ -164,6 +164,16 @@ const server = Bun.serve<WsClientData>({
 poller.start();
 scheduler.start();
 connectors.start();
+if (!runtime.demoMode) {
+  void connectors.syncAgyMcpServers().then((servers) => {
+    if (servers.length > 0) {
+      const summary = servers
+        .map((s) => `${s.name}(${s.tools.length})`)
+        .join(" · ");
+      console.log(`[daemon] MCPs de agy sincronizados: ${summary}`);
+    }
+  });
+}
 void github.getProfile().then((p) => {
   if (p.authenticated && p.login) {
     console.log(

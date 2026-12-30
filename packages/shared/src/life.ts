@@ -57,12 +57,7 @@ export function isConnectorId(value: string): value is ConnectorId {
 }
 
 export function isConnectorTransport(value: string): value is ConnectorTransport {
-  return (
-    value === "claude_mcp" ||
-    value === "agy_plugin" ||
-    value === "ics" ||
-    value === "mcp"
-  );
+  return value === "agy_plugin";
 }
 
 export function isMcpTransport(value: string): value is McpTransport {

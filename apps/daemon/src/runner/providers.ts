@@ -17,6 +17,7 @@ export interface ProviderRunInput {
   readOnly?: boolean;
   orchestratorMode?: boolean;
   systemPrompt?: string;
+  agyMcpAllowRules?: string[];
   demoMode?: boolean;
   catalogs?: Partial<ModelCatalogMap>;
   signal?: AbortSignal;
@@ -143,6 +144,12 @@ export function buildProviderCommand(input: ProviderRunInput): {
       args.push("--mode", "plan", "--disable-slash-commands");
     } else if (input.readOnly) {
       args.push("--mode", "plan");
+    }
+    if (input.agyMcpAllowRules && input.agyMcpAllowRules.length > 0) {
+      args.push(
+        "--settings",
+        JSON.stringify({ permissions: { allow: input.agyMcpAllowRules } }),
+      );
     }
     if (input.sessionId) {
       args.push("--conversation", input.sessionId);
@@ -617,6 +624,7 @@ export async function runProviderTurn(
     },
     {
       cwd: input.cwd,
+      env: input.provider === "agy" ? { AGY_UNATTENDED: "1" } : undefined,
       signal: input.signal,
     },
   );

@@ -128,6 +128,7 @@ interface ThreadsRailProps {
   ) => Promise<void>;
   onDeleteMcpServer: (id: string) => Promise<void>;
   onRefreshMcpServer: (id: string) => Promise<void>;
+  onSyncAgyMcpServers: () => Promise<void>;
   onDiscoverMcpServers: () => Promise<DiscoveredMcpServer[]>;
   onImportMcpServer: (entry: DiscoveredMcpServer) => Promise<void>;
   onCreateSchedule: (input: {
@@ -192,6 +193,7 @@ export function ThreadsRail({
   onUpdateMcpServer,
   onDeleteMcpServer,
   onRefreshMcpServer,
+  onSyncAgyMcpServers,
   onDiscoverMcpServers,
   onImportMcpServer,
   onCreateSchedule,
@@ -228,11 +230,10 @@ export function ThreadsRail({
   // Connectors & MCP Bridge state
   const [syncingConnId, setSyncingConnId] = useState<string | null>(null);
   const [runningBriefing, setRunningBriefing] = useState(false);
-  const [icsDraft, setIcsDraft] = useState("");
   const [gmailQueryDraft, setGmailQueryDraft] = useState<string | null>(null);
   const [showGmailQuery, setShowGmailQuery] = useState(false);
   const [discoveredMcp, setDiscoveredMcp] = useState<DiscoveredMcpServer[]>([]);
-  const [discoveringMcp, setDiscoveringMcp] = useState(false);
+  const [syncingAgyMcp, setSyncingAgyMcp] = useState(false);
   const [showAddMcp, setShowAddMcp] = useState(false);
   const [mcpName, setMcpName] = useState("");
   const [mcpTransport, setMcpTransport] = useState<McpTransport>("http");
@@ -375,13 +376,14 @@ export function ThreadsRail({
     setGoalRepo("");
   };
 
-  const handleDiscoverMcp = async () => {
-    setDiscoveringMcp(true);
+  const handleSyncAgyMcp = async () => {
+    setSyncingAgyMcp(true);
     try {
+      await onSyncAgyMcpServers();
       const list = await onDiscoverMcpServers();
-      setDiscoveredMcp(list);
+      setDiscoveredMcp(list.filter((d) => !d.alreadyImported));
     } finally {
-      setDiscoveringMcp(false);
+      setSyncingAgyMcp(false);
     }
   };
 
@@ -2037,62 +2039,10 @@ export function ThreadsRail({
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {c.summary}
                     </span>
-                    <select
-                      value={c.transport}
-                      onChange={(e) =>
-                        void onUpdateConnector(c.id, {
-                          transport: e.target.value as ConnectorTransport,
-                        })
-                      }
-                      className="mono"
-                      style={{
-                        fontSize: 10.5,
-                        padding: "2px 6px",
-                        borderRadius: 6,
-                        border: "1px solid var(--hairline)",
-                        background: "var(--bg-soft)",
-                        color: "var(--ink-2)",
-                      }}
-                    >
-                      <option value="claude_mcp">claude mcp</option>
-                      <option value="agy_plugin">agy plugin</option>
-                      {c.id === "gcalendar" && <option value="ics">ics (0 tokens)</option>}
-                      <option value="mcp">mcp puente</option>
-                    </select>
+                    <span className="domain-pill mono" style={{ flexShrink: 0 }}>
+                      agy
+                    </span>
                   </div>
-
-                  {c.id === "gcalendar" && c.transport === "ics" && (
-                    <div style={{ display: "flex", gap: 4 }}>
-                      <input
-                        type="text"
-                        className="mono"
-                        value={icsDraft || c.config.icsUrl || ""}
-                        onChange={(e) => setIcsDraft(e.target.value)}
-                        placeholder="https://calendar.google.com/calendar/ical/.../basic.ics"
-                        style={{
-                          flex: 1,
-                          minWidth: 0,
-                          fontSize: 11,
-                          padding: "5px 8px",
-                          borderRadius: 6,
-                          border: "1px solid var(--hairline)",
-                          outline: "none",
-                        }}
-                      />
-                      <button
-                        type="button"
-                        className="btn-outline"
-                        style={{ fontSize: 11, padding: "4px 8px" }}
-                        onClick={() =>
-                          void onUpdateConnector("gcalendar", {
-                            config: { icsUrl: icsDraft.trim() || null },
-                          })
-                        }
-                      >
-                        Guardar
-                      </button>
-                    </div>
-                  )}
 
                   {c.id === "gmail" && (
                     <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -2258,17 +2208,17 @@ export function ThreadsRail({
               }}
             >
               <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-2)" }}>
-                MCP Bridge ({mcpServers.length})
+                MCPs de agy ({mcpServers.length})
               </span>
               <div style={{ display: "flex", gap: 4 }}>
                 <button
                   type="button"
                   className="btn-ghost mono"
-                  disabled={discoveringMcp}
+                  disabled={syncingAgyMcp}
                   style={{ fontSize: 11, padding: "2px 6px" }}
-                  onClick={() => void handleDiscoverMcp()}
+                  onClick={() => void handleSyncAgyMcp()}
                 >
-                  {discoveringMcp ? "Buscando…" : "Detectar locales"}
+                  {syncingAgyMcp ? "Sincronizando…" : "Sincronizar agy"}
                 </button>
                 <button
                   type="button"
@@ -2406,7 +2356,7 @@ export function ThreadsRail({
 
             {mcpServers.length === 0 ? (
               <div className="soft-surface" style={{ padding: 11, fontSize: 12, color: "var(--ink-3)" }}>
-                Sin servidores MCP conectados todavía. Tocá <strong>Detectar locales</strong> para importar tus MCPs (ej. rutina) o sumá uno con <strong>+ MCP</strong>.
+                Sin MCPs cargados todavía. Tocá <strong>Sincronizar agy</strong> para traer tus MCPs habilitados de agy o sumá uno con <strong>+ MCP</strong>.
               </div>
             ) : (
               mcpServers.map((s) => {

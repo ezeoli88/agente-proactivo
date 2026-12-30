@@ -11,23 +11,20 @@ import { resolveSpawnCommand, runCommand } from "../runner/spawn";
 const MCP_PROTOCOL_VERSION = "2025-03-26";
 const CLIENT_INFO = { name: "agente-proactivo", version: "0.2.0" };
 
-const READ_PREFIXES = [
-  "get_",
-  "list_",
-  "read_",
-  "search_",
-  "query_",
-  "find_",
-  "fetch_",
-  "describe_",
-  "show_",
-  "check_",
-  "view_",
-  "inspect_",
-  "lookup_",
-];
-
-const READ_EXACT_TOKENS = new Set([
+const READ_TOKENS = new Set([
+  "get",
+  "list",
+  "read",
+  "search",
+  "query",
+  "find",
+  "fetch",
+  "describe",
+  "show",
+  "check",
+  "view",
+  "inspect",
+  "lookup",
   "status",
   "health",
   "ping",
@@ -38,10 +35,30 @@ const READ_EXACT_TOKENS = new Set([
   "calendars",
   "drafts",
   "labels",
+  "screenshot",
+  "snapshot",
+  "scroll",
+  "wait",
+  "sequentialthinking",
+]);
+
+/**
+ * Specific tools that are safe for read-only / research workflows even though
+ * their name contains a word like `open` or `close` (e.g. opening/closing
+ * Antigravity's own temporary browser research tabs).
+ */
+const SAFE_RESEARCH_TOOLS = new Set([
+  "chrome_open_tab",
+  "chrome_close_managed_tabs",
+  "chrome_screenshot",
+  "chrome_scroll",
+  "chrome_wait",
+  "take_screenshot",
+  "take_snapshot",
 ]);
 
 const WRITE_KEYWORDS =
-  /(?:^|_|-)(?:create|add|insert|write|save|set|update|edit|patch|put|post|delete|remove|drop|trash|purge|clear|send|reply|forward|log|record|move|rename|archive|cancel|approve|reject|click|type|fill|submit|navigate|open|close|run|exec|execute|eval|evaluate|mutate)(?:$|_|-)/i;
+  /(?:^|_|-)(?:create|add|insert|write|save|set|update|edit|patch|put|post|delete|remove|drop|trash|purge|clear|send|reply|forward|log|record|move|rename|archive|cancel|approve|reject|click|type|fill|submit|navigate|open|close|run|exec|execute|eval|evaluate|mutate|press|select|drag|upload|activate|batch)(?:$|_|-)/i;
 
 /**
  * Conservatively classifies whether an MCP tool is safe for automatic read-only execution.
@@ -58,10 +75,10 @@ export function inferToolReadOnly(
     return false;
   }
   const lower = toolName.trim().toLowerCase();
+  if (SAFE_RESEARCH_TOOLS.has(lower)) return true;
   if (WRITE_KEYWORDS.test(lower)) return false;
-  if (READ_PREFIXES.some((p) => lower.startsWith(p))) return true;
-  const parts = lower.split(/[_\-./]+/);
-  return parts.some((part) => READ_EXACT_TOKENS.has(part));
+  const parts = lower.split(/[_\-./]+/).filter(Boolean);
+  return parts.some((part) => READ_TOKENS.has(part));
 }
 
 interface JsonRpcResponse {
@@ -485,9 +502,78 @@ export async function invokeMcpServerTool(
   }
 }
 
+export async function invokeAgyMcpTool(
+  serverName: string,
+  toolName: string,
+  args: Record<string, unknown> = {},
+  opts: { cwd?: string; timeoutMs?: number } = {},
+): Promise<{ text: string; isError: boolean }> {
+  if (!Bun.which("agy")) {
+    return {
+      text: "CLI `agy` no encontrada en PATH para invocar el MCP.",
+      isError: true,
+    };
+  }
+  const allowRule = `mcp(${serverName}/${toolName})`;
+  const prompt = [
+    `Ejecuta únicamente la herramienta MCP \`${toolName}\` del servidor \`${serverName}\` con estos argumentos JSON exactos:`,
+    JSON.stringify(args),
+    "Devuelve únicamente el resultado obtenido en texto claro y conciso (sin acciones adicionales).",
+  ].join("\n");
+
+  const res = await runCommand(
+    "agy",
+    [
+      "-p",
+      prompt,
+      "--output-format",
+      "json",
+      "--settings",
+      JSON.stringify({ permissions: { allow: [allowRule] } }),
+    ],
+    {
+      cwd: opts.cwd,
+      timeoutMs: opts.timeoutMs ?? 60_000,
+      env: { AGY_UNATTENDED: "1" },
+    },
+  );
+
+  if (res.exitCode !== 0) {
+    return {
+      text: (res.stderr || res.stdout || `agy exit ${res.exitCode}`).slice(0, 320),
+      isError: true,
+    };
+  }
+
+  try {
+    const env = JSON.parse(res.stdout.trim()) as Record<string, unknown>;
+    if (Array.isArray(env.denied_actions) && env.denied_actions.length > 0) {
+      return {
+        text: `Permiso denegado por agy para ${allowRule}.`,
+        isError: true,
+      };
+    }
+    if (typeof env.error === "string" && env.error.trim()) {
+      return { text: env.error.trim().slice(0, 320), isError: true };
+    }
+    if (typeof env.response === "string" && env.response.trim()) {
+      return { text: env.response.trim(), isError: false };
+    }
+  } catch {
+    // fall through to raw stdout
+  }
+
+  const text = res.stdout.trim();
+  return {
+    text: text || "Sin salida del servidor MCP vía agy.",
+    isError: !text,
+  };
+}
+
 /**
  * Parses tabular output from `agy mcp list`:
  * NAME  TYPE  STATUS  COMMAND/URL
+ * Skips servers marked as `disabled`.
  */
 export function parseAgyMcpListOutput(
   stdout: string,
@@ -499,7 +585,8 @@ export function parseAgyMcpListOutput(
     if (!line || /^NAME\s+TYPE\s+STATUS/i.test(line)) continue;
     const m = /^(\S+)\s+(http|stdio)\s+(\S+)\s+(.+)$/i.exec(line);
     if (!m) continue;
-    const [, name, rawType, , target] = m;
+    const [, name, rawType, status, target] = m;
+    if (status.toLowerCase() === "disabled") continue;
     const type = rawType.toLowerCase() as "http" | "stdio";
     if (type === "http") {
       results.push({
@@ -527,7 +614,99 @@ export function parseAgyMcpListOutput(
 }
 
 /**
- * Safely discovers locally configured MCP servers via `agy mcp list` and optional
+ * Parses `agy plugin list` output and returns names of enabled plugins that
+ * declare one or more MCP servers.
+ */
+export function parseAgyPluginListOutput(stdout: string): string[] {
+  const pluginsWithMcp: string[] = [];
+  const lines = stdout.split(/\r?\n/);
+  let currentPlugin: string | null = null;
+  let currentEnabled = false;
+
+  for (const raw of lines) {
+    const pluginMatch = /^-\s+(\S+)\s+\(([^)]+)\)/.exec(raw.trim());
+    if (pluginMatch) {
+      currentPlugin = pluginMatch[1].trim();
+      currentEnabled = /\benabled\b/i.test(pluginMatch[2]);
+      continue;
+    }
+    if (currentPlugin && currentEnabled && /\bMCP\s+servers?\b/i.test(raw)) {
+      if (!pluginsWithMcp.includes(currentPlugin)) {
+        pluginsWithMcp.push(currentPlugin);
+      }
+    }
+  }
+  return pluginsWithMcp;
+}
+
+/**
+ * Reads MCP server definitions from enabled `agy` plugins under
+ * `~/.gemini/config/plugins/<plugin>/mcp_config.json`, matching agy's runtime
+ * naming convention `<plugin>_<serverKey>` and skipping IDE-only UI sidecars.
+ */
+export function readAgyPluginMcpConfigs(
+  pluginNames: string[],
+  pluginsRoot = join(homedir(), ".gemini", "config", "plugins"),
+): Array<Omit<DiscoveredMcpServer, "alreadyImported">> {
+  const out: Array<Omit<DiscoveredMcpServer, "alreadyImported">> = [];
+  for (const pluginName of pluginNames) {
+    const cfgPath = join(pluginsRoot, pluginName, "mcp_config.json");
+    if (!existsSync(cfgPath)) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+        mcpServers?: Record<
+          string,
+          {
+            url?: string;
+            serverUrl?: string;
+            command?: string;
+            args?: string[];
+          }
+        >;
+      };
+      for (const [serverKey, cfg] of Object.entries(parsed.mcpServers ?? {})) {
+        const fullName = `${pluginName}_${serverKey}`;
+        const url = (cfg.url || cfg.serverUrl || "").trim() || null;
+        if (url) {
+          out.push({
+            source: "agy",
+            name: fullName,
+            transport: "http",
+            url,
+            command: null,
+            args: [],
+          });
+          continue;
+        }
+        const cmd = cfg.command?.trim() || null;
+        const args = Array.isArray(cfg.args) ? cfg.args.map(String) : [];
+        if (!cmd) continue;
+        // Skip Antigravity IDE-only UI sidecar viewers
+        if (
+          cmd === "agy-node" ||
+          args.some((a) => /^sidecars[\\/]/i.test(a))
+        ) {
+          continue;
+        }
+        out.push({
+          source: "agy",
+          name: fullName,
+          transport: "stdio",
+          url: null,
+          command: cmd,
+          args,
+        });
+      }
+    } catch {
+      // ignore malformed plugin mcp_config.json
+    }
+  }
+  return out;
+}
+
+/**
+ * Safely discovers enabled MCP servers configured in `agy` (both standalone via
+ * `agy mcp list` and plugin MCPs via `agy plugin list`) plus optional
  * `~/.agente-proactivo/mcp.json` without reading private credentials.
  */
 export async function discoverLocalMcpServers(
@@ -552,9 +731,16 @@ export async function discoverLocalMcpServers(
     });
   } else {
     if (Bun.which("agy")) {
-      const res = await runCommand("agy", ["mcp", "list"], { timeoutMs: 10_000 });
-      if (res.exitCode === 0 && res.stdout) {
-        raw.push(...parseAgyMcpListOutput(res.stdout));
+      const [mcpRes, pluginRes] = await Promise.all([
+        runCommand("agy", ["mcp", "list"], { timeoutMs: 10_000 }),
+        runCommand("agy", ["plugin", "list"], { timeoutMs: 10_000 }),
+      ]);
+      if (mcpRes.exitCode === 0 && mcpRes.stdout) {
+        raw.push(...parseAgyMcpListOutput(mcpRes.stdout));
+      }
+      if (pluginRes.exitCode === 0 && pluginRes.stdout) {
+        const pluginNames = parseAgyPluginListOutput(pluginRes.stdout);
+        raw.push(...readAgyPluginMcpConfigs(pluginNames));
       }
     }
 
@@ -571,7 +757,7 @@ export async function discoverLocalMcpServers(
           const url = cfg.url || cfg.serverUrl || null;
           if (url) {
             raw.push({
-              source: "claude",
+              source: "local",
               name,
               transport: "http",
               url,
@@ -580,7 +766,7 @@ export async function discoverLocalMcpServers(
             });
           } else if (cfg.command) {
             raw.push({
-              source: "claude",
+              source: "local",
               name,
               transport: "stdio",
               url: null,

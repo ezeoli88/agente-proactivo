@@ -14,6 +14,7 @@ import {
   type BotConfig,
   type BotMood,
   type DecisionCard,
+  type DecisionCardBrand,
   type EffortLevel,
   type GoalStatus,
   type LifeDomain,
@@ -33,6 +34,9 @@ import {
   type SurfaceId,
   type TraceKind,
   type TraceTrigger,
+  type UiCard,
+  type UiMetricItem,
+  type UiSearchItem,
   type WatchedTarget,
 } from "@agente-proactivo/shared";
 import {
@@ -56,7 +60,55 @@ import {
   resolveRelativeOrIsoTime,
 } from "./runtime/scheduler";
 
-export const ORCHESTRATOR_HARNESS_VERSION = "v3-personal-connectors";
+export const ORCHESTRATOR_HARNESS_VERSION = "v5-rich-cards-widgets";
+
+export interface McpToolExecutionOutput {
+  server: string;
+  tool: string;
+  ok: boolean;
+  text: string;
+}
+
+export function buildMcpContinuationPrompt(params: {
+  userText: string;
+  outputs: McpToolExecutionOutput[];
+  round: number;
+  maxRounds: number;
+  includeUserContext?: boolean;
+}): string {
+  const perToolCap = params.outputs.length > 1 ? 7_500 : 14_000;
+  const blocks = params.outputs.map((o) => {
+    const trimmed = o.text.trim();
+    const body =
+      trimmed.length > perToolCap
+        ? `${trimmed.slice(0, perToolCap)}\n… [truncado]`
+        : trimmed || "(sin salida)";
+    return `### ${o.server}.${o.tool} (${o.ok ? "ok" : "error"})\n${body}`;
+  });
+
+  const isFinalRound = params.round >= params.maxRounds;
+  const guidance = isFinalRound
+    ? [
+        "Esta es la última ronda de herramientas: NO emitas más `<app_action> mcp_call`.",
+        "Responde ahora al usuario en español natural, claro y conciso resumiendo los datos reales obtenidos (NUNCA pegues JSON crudo).",
+      ]
+    : [
+        "Usa estos datos reales para responder directamente al usuario en español natural, claro y conciso (NUNCA pegues JSON crudo).",
+        "Cuando presentes resultados de búsqueda/productos/precios, correos o eventos, acompaña tu resumen con una `<ui_card>` tipada (por ej. `search`, `gmail`, `calendar`, `metrics`) o un `<ui_widget title=\"...\">` si conviene una visualización interactiva.",
+        "Si el resultado vino incompleto o vacío (por ejemplo, si una SPA o e-commerce como Mercado Libre solo mostró header/footer con `chrome_fetch_pages` en segundo plano), podés encadenar otro `<app_action>{\"action\":\"mcp_call\",...}</app_action>` de solo lectura: por ejemplo `chrome_open_tab` con `{\"url\":\"...\",\"active\":true,\"waitUntil\":\"complete\"}`, luego `chrome_wait` (`{\"tabId\":...,\"ms\":2000}`) + `chrome_get_page_text` (`{\"tabId\":...,\"maxChars\":15000}`) y cerrar con `chrome_close_managed_tabs` (`{}`).",
+        "No repitas frases como 'Busco ahora...' si ya vas a emitir otro paso; cuando tengas los datos, responde directamente con el resultado final.",
+      ];
+
+  const parts: string[] = [];
+  if (params.includeUserContext) {
+    parts.push(`Pedido original del usuario:\n${params.userText}`);
+  }
+  parts.push(
+    `[Resultados de herramientas MCP ejecutadas (ronda ${params.round}/${params.maxRounds})]\n\n${blocks.join("\n\n")}`,
+  );
+  parts.push(guidance.join("\n"));
+  return parts.join("\n\n");
+}
 
 /**
  * Only explicitly allowlisted write commands may be executed when the user
@@ -121,6 +173,7 @@ export interface ParsedOrchestratorDirectives {
   goalCreates: GoalCreateDirective[];
   goalUpdates: GoalUpdateDirective[];
   appActions: AppActionDirective[];
+  uiCards: UiCard[];
 }
 
 const SPAWN_THREAD_RE = /<spawn_thread>\s*([\s\S]*?)\s*<\/spawn_thread>/gi;
@@ -128,11 +181,210 @@ const SCHEDULE_RE = /<schedule>\s*([\s\S]*?)\s*<\/schedule>/gi;
 const GOAL_CREATE_RE = /<goal_create>\s*([\s\S]*?)\s*<\/goal_create>/gi;
 const GOAL_UPDATE_RE = /<goal_update>\s*([\s\S]*?)\s*<\/goal_update>/gi;
 const APP_ACTION_RE = /<app_action>\s*([\s\S]*?)\s*<\/app_action>/gi;
+const UI_CARD_RE = /<ui_card>\s*([\s\S]*?)\s*<\/ui_card>/gi;
+const UI_WIDGET_RE = /<ui_widget\b([^>]*)>\s*([\s\S]*?)\s*<\/ui_widget>/gi;
 const ALIAS_ACTION_RE =
   /<(memory_write|watch_add|watch_all_repos|watch_remove|github_scan|config_update|mobile_setup|show_mobile_qr|build_android|task_add|task_update|task_complete|task_delete|connector_sync|connector_toggle|briefing_now|mcp_call|gmail_draft|gmail_send|gmail_reply|gcalendar_create|gcalendar_update|gcalendar_delete)>\s*([\s\S]*?)\s*<\/\1>/gi;
 const PARTIAL_DIRECTIVE_TAIL_RE =
-  /<(?:app_action|spawn_thread|schedule|goal_create|goal_update|memory_write|watch_add|watch_all_repos|watch_remove|github_scan|config_update|mobile_setup|show_mobile_qr|build_android|task_add|task_update|task_complete|task_delete|connector_sync|connector_toggle|briefing_now|mcp_call|gmail_draft|gmail_send|gmail_reply|gcalendar_create|gcalendar_update|gcalendar_delete)[\s\S]*$/i;
+  /<(?:app_action|ui_card|ui_widget|spawn_thread|schedule|goal_create|goal_update|memory_write|watch_add|watch_all_repos|watch_remove|github_scan|config_update|mobile_setup|show_mobile_qr|build_android|task_add|task_update|task_complete|task_delete|connector_sync|connector_toggle|briefing_now|mcp_call|gmail_draft|gmail_send|gmail_reply|gcalendar_create|gcalendar_update|gcalendar_delete)[\s\S]*$/i;
 const PARTIAL_OPENING_TAG_RE = /<[a-z_]{0,18}$/i;
+
+function safeHttpUrl(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+  } catch {
+    // ignore invalid URLs
+  }
+  return undefined;
+}
+
+function normalizeUiCard(obj: Record<string, unknown>): UiCard | null {
+  const rawType = typeof obj.type === "string" ? obj.type.trim().toLowerCase() : "";
+
+  if (rawType === "gmail") {
+    const subject =
+      (typeof obj.subject === "string" && obj.subject.trim()) || "(Sin asunto)";
+    const statusRaw = typeof obj.status === "string" ? obj.status.trim().toLowerCase() : "";
+    const status =
+      statusRaw === "draft" ||
+      statusRaw === "pending" ||
+      statusRaw === "sent" ||
+      statusRaw === "inbox" ||
+      statusRaw === "summary"
+        ? statusRaw
+        : undefined;
+    return {
+      type: "gmail",
+      status,
+      to: typeof obj.to === "string" && obj.to.trim() ? obj.to.trim() : undefined,
+      from: typeof obj.from === "string" && obj.from.trim() ? obj.from.trim() : undefined,
+      subject,
+      body:
+        typeof obj.body === "string" && obj.body.trim()
+          ? obj.body.trim().slice(0, 1200)
+          : typeof obj.snippet === "string" && obj.snippet.trim()
+            ? obj.snippet.trim().slice(0, 1200)
+            : undefined,
+      date: typeof obj.date === "string" && obj.date.trim() ? obj.date.trim() : undefined,
+      url: safeHttpUrl(obj.url),
+    };
+  }
+
+  if (rawType === "calendar") {
+    const title =
+      (typeof obj.title === "string" && obj.title.trim()) ||
+      (typeof obj.summary === "string" && obj.summary.trim()) ||
+      "";
+    const start = typeof obj.start === "string" ? obj.start.trim() : "";
+    if (!title || !start) return null;
+    const statusRaw = typeof obj.status === "string" ? obj.status.trim().toLowerCase() : "";
+    const status =
+      statusRaw === "upcoming" ||
+      statusRaw === "pending" ||
+      statusRaw === "created" ||
+      statusRaw === "updated" ||
+      statusRaw === "deleted"
+        ? statusRaw
+        : undefined;
+    const attendees = Array.isArray(obj.attendees)
+      ? obj.attendees.map(String).map((s) => s.trim()).filter(Boolean).slice(0, 10)
+      : undefined;
+    return {
+      type: "calendar",
+      status,
+      title,
+      start,
+      end: typeof obj.end === "string" && obj.end.trim() ? obj.end.trim() : undefined,
+      allDay: typeof obj.allDay === "boolean" ? obj.allDay : undefined,
+      location:
+        typeof obj.location === "string" && obj.location.trim()
+          ? obj.location.trim()
+          : undefined,
+      attendees: attendees && attendees.length > 0 ? attendees : undefined,
+      meetLink: safeHttpUrl(obj.meetLink ?? obj.meet),
+      calendarName:
+        typeof obj.calendarName === "string" && obj.calendarName.trim()
+          ? obj.calendarName.trim()
+          : undefined,
+      notes:
+        typeof obj.notes === "string" && obj.notes.trim()
+          ? obj.notes.trim().slice(0, 500)
+          : undefined,
+    };
+  }
+
+  if (rawType === "search" || rawType === "products" || rawType === "results") {
+    const rawItems = Array.isArray(obj.items) ? obj.items : [];
+    const items: UiSearchItem[] = [];
+    for (const entry of rawItems.slice(0, 12)) {
+      if (!entry || typeof entry !== "object") continue;
+      const e = entry as Record<string, unknown>;
+      const title = typeof e.title === "string" ? e.title.trim() : "";
+      if (!title) continue;
+      items.push({
+        title: title.slice(0, 160),
+        price:
+          typeof e.price === "string" && e.price.trim()
+            ? e.price.trim().slice(0, 48)
+            : undefined,
+        originalPrice:
+          typeof e.originalPrice === "string" && e.originalPrice.trim()
+            ? e.originalPrice.trim().slice(0, 48)
+            : undefined,
+        subtitle:
+          typeof e.subtitle === "string" && e.subtitle.trim()
+            ? e.subtitle.trim().slice(0, 140)
+            : undefined,
+        source:
+          typeof e.source === "string" && e.source.trim()
+            ? e.source.trim().slice(0, 48)
+            : undefined,
+        badge:
+          typeof e.badge === "string" && e.badge.trim()
+            ? e.badge.trim().slice(0, 40)
+            : undefined,
+        url: safeHttpUrl(e.url ?? e.link),
+        image: safeHttpUrl(e.image ?? e.thumbnail),
+      });
+    }
+    if (items.length === 0) return null;
+    return {
+      type: "search",
+      title:
+        typeof obj.title === "string" && obj.title.trim()
+          ? obj.title.trim().slice(0, 100)
+          : undefined,
+      source:
+        typeof obj.source === "string" && obj.source.trim()
+          ? obj.source.trim().slice(0, 50)
+          : undefined,
+      query:
+        typeof obj.query === "string" && obj.query.trim()
+          ? obj.query.trim().slice(0, 80)
+          : undefined,
+      items,
+    };
+  }
+
+  if (rawType === "metrics" || rawType === "kpi") {
+    const title = typeof obj.title === "string" ? obj.title.trim() : "";
+    const rawMetrics = Array.isArray(obj.metrics) ? obj.metrics : [];
+    const metrics: UiMetricItem[] = [];
+    for (const entry of rawMetrics.slice(0, 8)) {
+      if (!entry || typeof entry !== "object") continue;
+      const e = entry as Record<string, unknown>;
+      const label = typeof e.label === "string" ? e.label.trim() : "";
+      const value =
+        typeof e.value === "string" || typeof e.value === "number"
+          ? String(e.value).trim()
+          : "";
+      if (!label || !value) continue;
+      const toneRaw = typeof e.tone === "string" ? e.tone.trim().toLowerCase() : "";
+      const tone =
+        toneRaw === "ok" || toneRaw === "warn" || toneRaw === "err" || toneRaw === "neutral"
+          ? toneRaw
+          : undefined;
+      metrics.push({
+        label: label.slice(0, 48),
+        value: value.slice(0, 48),
+        delta:
+          typeof e.delta === "string" && e.delta.trim()
+            ? e.delta.trim().slice(0, 32)
+            : undefined,
+        tone,
+      });
+    }
+    if (!title || metrics.length === 0) return null;
+    const iconRaw = typeof obj.icon === "string" ? obj.icon.trim().toLowerCase() : "";
+    const icon =
+      iconRaw === "health" ||
+      iconRaw === "finance" ||
+      iconRaw === "dev" ||
+      iconRaw === "calendar" ||
+      iconRaw === "gmail" ||
+      iconRaw === "spark"
+        ? iconRaw
+        : undefined;
+    return {
+      type: "metrics",
+      title: title.slice(0, 90),
+      subtitle:
+        typeof obj.subtitle === "string" && obj.subtitle.trim()
+          ? obj.subtitle.trim().slice(0, 120)
+          : undefined,
+      icon,
+      metrics,
+    };
+  }
+
+  return null;
+}
 
 function parseJsonPayload(raw: string): Record<string, unknown> | null {
   const cleaned = raw
@@ -162,6 +414,8 @@ export function sanitizeStreamingOrchestratorText(text: string): string {
     .replace(GOAL_CREATE_RE, "")
     .replace(GOAL_UPDATE_RE, "")
     .replace(APP_ACTION_RE, "")
+    .replace(UI_CARD_RE, "")
+    .replace(UI_WIDGET_RE, "")
     .replace(ALIAS_ACTION_RE, "")
     .replace(PARTIAL_DIRECTIVE_TAIL_RE, "")
     .replace(PARTIAL_OPENING_TAG_RE, "")
@@ -182,6 +436,7 @@ export function parseOrchestratorDirectives(
   const goalCreates: GoalCreateDirective[] = [];
   const goalUpdates: GoalUpdateDirective[] = [];
   const appActions: AppActionDirective[] = [];
+  const uiCards: UiCard[] = [];
 
   let stripped = rawText.replace(SPAWN_THREAD_RE, (_m, inner: string) => {
     const obj = parseJsonPayload(inner);
@@ -309,6 +564,40 @@ export function parseOrchestratorDirectives(
     },
   );
 
+  stripped = stripped.replace(UI_CARD_RE, (_m, inner: string) => {
+    if (uiCards.length >= 6) return "";
+    const obj = parseJsonPayload(inner);
+    if (!obj) return "";
+    const card = normalizeUiCard(obj);
+    if (card) uiCards.push(card);
+    return "";
+  });
+
+  stripped = stripped.replace(
+    UI_WIDGET_RE,
+    (_m, attrsRaw: string, inner: string) => {
+      if (uiCards.length >= 6) return "";
+      const html = inner
+        .trim()
+        .replace(/^```(?:html)?\s*/i, "")
+        .replace(/\s*```$/i, "")
+        .trim();
+      if (!html) return "";
+      const titleMatch = /\btitle=["']([^"']{1,100})["']/i.exec(attrsRaw || "");
+      const heightMatch = /\bheight=["']?(\d{2,3})["']?/i.exec(attrsRaw || "");
+      const parsedHeight = heightMatch
+        ? Math.max(100, Math.min(640, Number.parseInt(heightMatch[1], 10)))
+        : undefined;
+      uiCards.push({
+        type: "widget",
+        title: titleMatch?.[1]?.trim() || undefined,
+        html: html.slice(0, 48_000),
+        height: parsedHeight,
+      });
+      return "";
+    },
+  );
+
   const replyText = stripped.replace(/\n{3,}/g, "\n\n").trim();
   const hasAction =
     spawnRequests.length > 0 ||
@@ -322,12 +611,15 @@ export function parseOrchestratorDirectives(
       replyText ||
       (hasAction
         ? "Listo, ejecuté la acción solicitada."
-        : rawText.trim()),
+        : uiCards.length > 0
+          ? ""
+          : rawText.trim()),
     spawnRequests,
     scheduleRequests,
     goalCreates,
     goalUpdates,
     appActions,
+    uiCards,
   };
 }
 
@@ -354,11 +646,19 @@ function buildOrchestratorSystemPrompt(botName: string): string {
     '  - Crear borrador seguro en Gmail (no envía): <app_action>{"action":"gmail_draft","to":"persona@mail.com","subject":"Asunto","body":"Texto del borrador"}</app_action>',
     '  - Enviar/responder mail (pide aprobación al usuario): <app_action>{"action":"gmail_send","to":"persona@mail.com","subject":"Asunto","body":"Texto"}</app_action> / <app_action>{"action":"gmail_reply","messageId":"id","body":"Respuesta"}</app_action>',
     '  - Crear/actualizar/borrar evento en Google Calendar (pide aprobación al usuario): <app_action>{"action":"gcalendar_create","title":"Dentista","start":"ISO-8601","end":"ISO-8601","location":"","attendees":[]}</app_action> / `gcalendar_update` / `gcalendar_delete`',
-    '- MCP Bridge (reutiliza servidores MCP conectados; lectura corre directo, escritura pide aprobación):',
+    '- MCP Bridge (reutiliza servidores MCP de agy; lectura corre directo y te devolvemos el resultado automáticamente en el siguiente turno para que lo leas y respondas limpio al usuario SIN pegar JSON crudo; escritura pide aprobación):',
     '  - <app_action>{"action":"mcp_call","server":"nombre_o_id","tool":"nombre_tool","args":{}}</app_action>',
+    '  - Para buscar/leer en el Chrome real (`agy-chrome_agy-chrome`): usa `chrome_fetch_pages` para páginas rápidas, pero para SPAs o e-commerce pesados (ej. Mercado Libre) que no renderizan resultados en pestaña inactiva usa `chrome_open_tab` (`{"url":"...","active":true,"waitUntil":"complete"}`), luego `chrome_wait` (`{"tabId":...,"ms":2000}`) + `chrome_get_page_text` (`{"tabId":...,"maxChars":15000}`), y cierra siempre tus pestañas con `chrome_close_managed_tabs` (`{}`).',
     '- Memoria persistente (AGENTS.md | personal.md | routines.md | projects.md | preferences.md | feedback.md): <app_action>{"action":"memory_write","file":"personal.md","mode":"append","content":"- Dato concreto a recordar"}</app_action> y Dreaming: <app_action>{"action":"memory_dream"}</app_action>',
     '- GitHub: `watch_add`, `watch_all_repos`, `watch_remove`, `github_scan`',
     '- Android / Config / Gobernanza: `mobile_setup`, `build_android`, `config_update`, `rotate_token`, `kill_switch`, `resume_runtime`, `goal_delete`, `goal_run`, `schedule_toggle`, `schedule_delete`, `thread_cancel`',
+    '- Cards visuales nativas (<ui_card>, se renderizan bonitas en desktop y Android con logos y tema claro/oscuro):',
+    '  - Búsquedas / productos / comparativas: <ui_card>{"type":"search","title":"PlayStation 5 · Mercado Libre","source":"Mercado Libre","items":[{"title":"Sony PS5 Slim 1TB","price":"$ 1.299.999","subtitle":"12 cuotas · Envío gratis","badge":"Mejor precio","url":"https://..."}]}</ui_card>',
+    '  - Correo Gmail (solo para resúmenes/lectura; NO la emitas junto a `gmail_draft`/`gmail_send`/`gmail_reply` porque esas acciones ya generan su propia card): <ui_card>{"type":"gmail","status":"inbox|summary","from":"...","subject":"...","body":"...","date":"..."}</ui_card>',
+    '  - Evento Google Calendar (solo para mostrar agenda/lectura; NO la emitas junto a `gcalendar_create`/`gcalendar_update`/`gcalendar_delete` porque esas acciones ya generan su propia card de confirmación): <ui_card>{"type":"calendar","status":"upcoming","title":"Turno médico","start":"2027-01-05T11:00:00-03:00","end":"2027-01-05T12:00:00-03:00","location":"Consultorio","meetLink":"https://..."}</ui_card>',
+    '  - Métricas / KPIs (salud, finanzas, resumen): <ui_card>{"type":"metrics","title":"Resumen de hoy","icon":"health|finance|dev|spark","metrics":[{"label":"Sueño","value":"7h 40m","delta":"+25m","tone":"ok"}]}</ui_card>',
+    '- Widgets interactivos al vuelo (<ui_widget>, corre en iframe aislado con variables CSS del tema `--bg-elevated`, `--bg-soft`, `--ink-1`, `--ink-2`, `--ink-3`, `--hairline`, `--sig-ok`, `--sig-warn`, `--sig-err`):',
+    '  - Úsalo cuando una calculadora, gráfico SVG/Canvas, comparador interactivo o mini-herramienta aporte valor visual real: <ui_widget title="Comparador de cuotas"><div>...HTML/CSS/JS autocontenido...</div></ui_widget>',
     '- Hilos técnicos: <spawn_thread>{"title":"Título corto","prompt":"Instrucción completa","repo":"owner/repo o null","prNumber":null,"goalId":null,"readOnly":true}</spawn_thread>',
     '- Recordatorio o cron: <schedule>{"title":"Título","prompt":"Qué revisar","runAt":"+2h o ISO","cron":null,"goalId":null}</schedule>',
     '- Objetivo continuo por dominio (personal|dev|salud|finanzas|hogar|aprendizaje): <goal_create>{"title":"Objetivo","domain":"personal","description":"Contexto","successCriteria":"Criterio","repo":null,"cadenceMinutes":1440}</goal_create> y <goal_update>{"id":"gl_...","status":"active|paused|completed","progressNote":"Avance"}</goal_update>',
@@ -547,6 +847,7 @@ export class Orchestrator {
 
   private orchestratorQueue: OrchestratorQueueItem[] = [];
   private orchestratorBusy = false;
+  private activityLabel: string | null = null;
   private orchestratorAbort: AbortController | null = null;
 
   private threadAbortMap = new Map<string, AbortController>();
@@ -606,6 +907,7 @@ export class Orchestrator {
 
     return {
       orchestratorBusy: this.orchestratorBusy,
+      activityLabel: this.activityLabel,
       orchestratorQueueLength: this.orchestratorQueue.length,
       queuedOrchestratorMessages,
       activeThreadIds: Array.from(this.threadAbortMap.keys()),
@@ -916,6 +1218,7 @@ export class Orchestrator {
     if (!next) return;
 
     this.orchestratorBusy = true;
+    this.activityLabel = "Pensando…";
     this.emitRuntimeState();
 
     let deferredUserMsg: OrchestratorMessage | null = null;
@@ -947,6 +1250,7 @@ export class Orchestrator {
       });
     } finally {
       this.orchestratorBusy = false;
+      this.activityLabel = null;
       this.orchestratorAbort = null;
       this.events.emit({
         type: "orchestrator.stream",
@@ -1030,34 +1334,20 @@ export class Orchestrator {
     }
 
     const systemPrompt = buildOrchestratorSystemPrompt(config.name);
-    const runTurn = (sessionId: string | null) =>
+    const agyMcpAllowRules = this.connectors?.getAgyMcpAllowRules();
+    const runTurnWithPrompt = (sessionId: string | null, promptText: string) =>
       runProviderTurn(
         {
           provider: config.provider,
           model: config.model,
           effort: config.effort,
-          prompt: buildOrchestratorUserPrompt({
-            text: task.text,
-            botName: config.name,
-            config,
-            remote,
-            githubContext,
-            personalConnectorsContext,
-            includeInstructions: config.provider !== "claude" && !sessionId,
-            memoryContext,
-            watched,
-            goals,
-            tasks,
-            schedules,
-            threads: recentThreads,
-            recentConversation: !sessionId ? recentConversation : undefined,
-            preamble: task.preamble,
-          }),
+          prompt: promptText,
           sessionId,
           cwd: this.runtime.orchestratorDir,
           readOnly: true,
           orchestratorMode: true,
           systemPrompt,
+          agyMcpAllowRules,
           demoMode: this.runtime.demoMode,
           catalogs: this.models?.getCatalogs(),
           signal: abort.signal,
@@ -1073,11 +1363,34 @@ export class Orchestrator {
         },
       );
 
-    let result = await runTurn(reusableSessionId);
+    const buildInitialPrompt = (sessionId: string | null) =>
+      buildOrchestratorUserPrompt({
+        text: task.text,
+        botName: config.name,
+        config,
+        remote,
+        githubContext,
+        personalConnectorsContext,
+        includeInstructions: config.provider !== "claude" && !sessionId,
+        memoryContext,
+        watched,
+        goals,
+        tasks,
+        schedules,
+        threads: recentThreads,
+        recentConversation: !sessionId ? recentConversation : undefined,
+        preamble: task.preamble,
+      });
+
+    let result = await runTurnWithPrompt(
+      reusableSessionId,
+      buildInitialPrompt(reusableSessionId),
+    );
     if (result.exitCode !== 0 && !result.cancelled && reusableSessionId) {
-      result = await runTurn(null);
+      result = await runTurnWithPrompt(null, buildInitialPrompt(null));
     }
 
+    let currentSessionId = result.sessionId ?? reusableSessionId;
     if (result.sessionId && !result.cancelled) {
       this.store.setOrchestratorSession(
         result.sessionId,
@@ -1096,20 +1409,169 @@ export class Orchestrator {
       return { replyMessage: null, thread: null, threads: [] };
     }
 
-    const directives = parseOrchestratorDirectives(result.finalText);
+    let totalDurationMs = result.durationMs;
+    let totalInputTokens = result.usage?.inputTokens ?? 0;
+    let totalOutputTokens = result.usage?.outputTokens ?? 0;
+    let totalCostUsd = result.usage?.costUsd ?? 0;
+    let hasUsageTokens = Boolean(
+      result.usage?.inputTokens || result.usage?.outputTokens,
+    );
+    let hasUsageCost = result.usage?.costUsd != null;
+
+    let directives = parseOrchestratorDirectives(result.finalText);
     const actionResults: OrchestratorActionResult[] = [];
+    const collectedGoalCreates = [...directives.goalCreates];
+    const collectedGoalUpdates = [...directives.goalUpdates];
+    const collectedScheduleRequests = [...directives.scheduleRequests];
+    const collectedSpawnRequests = [...directives.spawnRequests];
     let mobileCard: MobileInstallCard | undefined;
     let actionDecisionCard: DecisionCard | undefined;
-    let actionFollowUpText: string | undefined;
+    const actionFollowUpParts: string[] = [];
+    const generatedCards: UiCard[] = [];
 
-    // 0. Execute real harness app actions (inbox, connectors, MCP, repos, memory, mobile, config)
-    if (directives.appActions.length > 0) {
-      const exec = await this.executeAppActions(directives.appActions);
-      actionResults.push(...exec.results);
-      if (exec.mobileCard) mobileCard = exec.mobileCard;
-      if (exec.decisionCard) actionDecisionCard = exec.decisionCard;
-      if (exec.followUpText) actionFollowUpText = exec.followUpText;
+    let openedManagedChromeTab = false;
+    let closedManagedChromeTabs = false;
+
+    const MAX_MCP_ROUNDS = 4;
+    let mcpRound = 0;
+
+    // 0. Execute real harness app actions with an agentic MCP tool-result loop:
+    //    when read-only `mcp_call` actions run, feed their real outputs back to the
+    //    orchestrator so it can inspect, chain steps (e.g. SPA active tab + close),
+    //    and write a clean Spanish answer without dumping raw JSON to the user.
+    while (true) {
+      let mcpOutputs: McpToolExecutionOutput[] = [];
+      if (directives.appActions.length > 0) {
+        const firstMcp = directives.appActions.find(
+          (a) => a.action.toLowerCase() === "mcp_call",
+        );
+        if (firstMcp) {
+          const srvName = String(
+            firstMcp.payload.server ?? firstMcp.payload.serverId ?? "",
+          ).toLowerCase();
+          this.activityLabel = srvName.includes("chrome")
+            ? "Buscando en tu Chrome…"
+            : srvName
+              ? `Consultando ${srvName}…`
+              : "Consultando herramienta MCP…";
+          this.emitRuntimeState();
+        }
+        for (const a of directives.appActions) {
+          if (a.action.toLowerCase() === "mcp_call") {
+            const tool = String(a.payload.tool ?? "").trim().toLowerCase();
+            if (tool === "chrome_open_tab") openedManagedChromeTab = true;
+            if (tool === "chrome_close_managed_tabs") closedManagedChromeTabs = true;
+          }
+        }
+        const exec = await this.executeAppActions(directives.appActions);
+        actionResults.push(...exec.results);
+        if (exec.mobileCard) mobileCard = exec.mobileCard;
+        if (exec.decisionCard) actionDecisionCard = exec.decisionCard;
+        if (exec.followUpText) actionFollowUpParts.push(exec.followUpText);
+        if (exec.cards.length > 0) generatedCards.push(...exec.cards);
+        mcpOutputs = exec.mcpOutputs;
+      }
+
+      if (
+        mcpOutputs.length === 0 ||
+        this.runtime.demoMode ||
+        abort.signal.aborted ||
+        mcpRound >= MAX_MCP_ROUNDS
+      ) {
+        break;
+      }
+
+      mcpRound += 1;
+      this.activityLabel = "Analizando resultados…";
+      this.emitRuntimeState();
+      // Clear intermediate tool-announcement text so the UI shows the thinking
+      // indicator while Charlie reads the MCP output and composes the real answer.
+      this.events.emit({
+        type: "orchestrator.stream",
+        data: { text: "", done: false },
+      });
+
+      const contPrompt = buildMcpContinuationPrompt({
+        userText: task.text,
+        outputs: mcpOutputs,
+        round: mcpRound,
+        maxRounds: MAX_MCP_ROUNDS,
+        includeUserContext: !currentSessionId,
+      });
+
+      let nextRes = await runTurnWithPrompt(currentSessionId, contPrompt);
+      if (nextRes.exitCode !== 0 && !nextRes.cancelled && currentSessionId) {
+        nextRes = await runTurnWithPrompt(
+          null,
+          buildMcpContinuationPrompt({
+            userText: task.text,
+            outputs: mcpOutputs,
+            round: mcpRound,
+            maxRounds: MAX_MCP_ROUNDS,
+            includeUserContext: true,
+          }),
+        );
+      }
+
+      totalDurationMs += nextRes.durationMs;
+      if (nextRes.usage?.inputTokens) {
+        totalInputTokens += nextRes.usage.inputTokens;
+        hasUsageTokens = true;
+      }
+      if (nextRes.usage?.outputTokens) {
+        totalOutputTokens += nextRes.usage.outputTokens;
+        hasUsageTokens = true;
+      }
+      if (nextRes.usage?.costUsd != null) {
+        totalCostUsd += nextRes.usage.costUsd;
+        hasUsageCost = true;
+      }
+
+      if (nextRes.sessionId && !nextRes.cancelled) {
+        currentSessionId = nextRes.sessionId;
+        this.store.setOrchestratorSession(
+          nextRes.sessionId,
+          config.provider,
+          ORCHESTRATOR_HARNESS_VERSION,
+        );
+      }
+
+      if (nextRes.cancelled) {
+        const doneTrace = this.store.finishTrace(trace.id, {
+          status: "cancelled",
+          durationMs: totalDurationMs,
+          summary: "Cancelado por Kill Switch",
+        });
+        if (doneTrace) this.events.emit({ type: "trace.updated", data: doneTrace });
+        return { replyMessage: null, thread: null, threads: [] };
+      }
+
+      result = nextRes;
+      directives = parseOrchestratorDirectives(nextRes.finalText);
+      collectedGoalCreates.push(...directives.goalCreates);
+      collectedGoalUpdates.push(...directives.goalUpdates);
+      collectedScheduleRequests.push(...directives.scheduleRequests);
+      collectedSpawnRequests.push(...directives.spawnRequests);
     }
+
+    // Safety net: if an agentic browser loop opened temporary managed tabs and
+    // forgot to close them before answering, clean them up automatically.
+    if (openedManagedChromeTab && !closedManagedChromeTabs && this.connectors) {
+      const chromeSrv = this.connectors.resolveMcpTool(
+        "agy-chrome_agy-chrome",
+        "chrome_close_managed_tabs",
+      );
+      if (chromeSrv) {
+        await this.connectors
+          .callMcpTool(chromeSrv.server.id, "chrome_close_managed_tabs", {})
+          .catch(() => null);
+      }
+    }
+
+    const actionFollowUpText =
+      actionFollowUpParts.length > 0
+        ? actionFollowUpParts.join("\n\n")
+        : undefined;
 
     const refreshedWatched = this.store.listWatched();
     const latestConfig = this.store.getConfig();
@@ -1117,7 +1579,7 @@ export class Orchestrator {
     // 1. Apply goal creates & updates
     let goalsMutated = false;
     let linkedGoalId = task.goalId ?? null;
-    for (const gc of directives.goalCreates) {
+    for (const gc of collectedGoalCreates) {
       const resolvedRepo = gc.repo
         ? this.resolveRepoSpec(gc.repo).repo
         : null;
@@ -1135,7 +1597,7 @@ export class Orchestrator {
         detail: created.successCriteria || created.description,
       });
     }
-    for (const gu of directives.goalUpdates) {
+    for (const gu of collectedGoalUpdates) {
       const updated = this.store.updateGoal(gu.id, {
         status: gu.status,
         progressNote: gu.progressNote,
@@ -1161,7 +1623,7 @@ export class Orchestrator {
 
     // 2. Apply self-scheduled follow-ups / crons
     let schedulesMutated = false;
-    for (const sr of directives.scheduleRequests) {
+    for (const sr of collectedScheduleRequests) {
       const kind = sr.cronExpr ? "cron" : "once";
       const nextRunAt = sr.cronExpr
         ? computeNextCronRun(sr.cronExpr)
@@ -1205,7 +1667,7 @@ export class Orchestrator {
     }> = [];
 
     const allowedSpawns =
-      task.chainDepth < 2 ? directives.spawnRequests : [];
+      task.chainDepth < 2 ? collectedSpawnRequests : [];
 
     for (const req of allowedSpawns) {
       const resolvedSpec = req.repo ? this.resolveRepoSpec(req.repo) : { repo: null, prNumber: null };
@@ -1244,6 +1706,24 @@ export class Orchestrator {
       });
     }
 
+    const hasGeneratedGmail =
+      actionDecisionCard?.brand === "gmail" ||
+      generatedCards.some((c) => c.type === "gmail");
+    const hasGeneratedCalendar =
+      actionDecisionCard?.brand === "calendar" ||
+      generatedCards.some((c) => c.type === "calendar");
+
+    const filteredDirectiveCards = directives.uiCards.filter((c) => {
+      if (c.type === "gmail" && hasGeneratedGmail) return false;
+      if (c.type === "calendar" && hasGeneratedCalendar) return false;
+      return true;
+    });
+
+    const finalCards: UiCard[] = [
+      ...generatedCards,
+      ...filteredDirectiveCards,
+    ].slice(0, 6);
+
     const replyMessage = this.store.addOrchestratorMessage({
       role: "bot",
       text: directives.replyText,
@@ -1254,6 +1734,7 @@ export class Orchestrator {
       decisionCard: actionDecisionCard,
       actions: actionResults.length > 0 ? actionResults : undefined,
       mobileCard,
+      cards: finalCards.length > 0 ? finalCards : undefined,
     });
     // Emit the final message BEFORE clearing the live stream so clients swap
     // atomically without a blank frame or thinking-indicator flash.
@@ -1265,10 +1746,10 @@ export class Orchestrator {
 
     const doneTrace = this.store.finishTrace(trace.id, {
       status: result.exitCode === 0 ? "ok" : "error",
-      durationMs: result.durationMs,
-      inputTokens: result.usage?.inputTokens ?? null,
-      outputTokens: result.usage?.outputTokens ?? null,
-      costUsd: result.usage?.costUsd ?? null,
+      durationMs: totalDurationMs,
+      inputTokens: hasUsageTokens ? totalInputTokens : null,
+      outputTokens: hasUsageTokens ? totalOutputTokens : null,
+      costUsd: hasUsageCost ? totalCostUsd : null,
       summary: directives.replyText.slice(0, 140),
       error: result.exitCode !== 0 ? directives.replyText.slice(0, 300) : null,
     });
@@ -1325,11 +1806,15 @@ export class Orchestrator {
     mobileCard?: MobileInstallCard;
     decisionCard?: DecisionCard;
     followUpText?: string;
+    mcpOutputs: McpToolExecutionOutput[];
+    cards: UiCard[];
   }> {
     const results: OrchestratorActionResult[] = [];
     let mobileCard: MobileInstallCard | undefined;
     let decisionCard: DecisionCard | undefined;
     const followUpBlocks: string[] = [];
+    const mcpOutputs: McpToolExecutionOutput[] = [];
+    const cards: UiCard[] = [];
     let watchedMutated = false;
     let tasksMutated = false;
     let connectorsMutated = false;
@@ -1337,6 +1822,7 @@ export class Orchestrator {
 
     const queueApproval = (params: {
       kind: PendingActionKind;
+      brand?: DecisionCardBrand;
       title: string;
       summary: string;
       question: string;
@@ -1353,6 +1839,7 @@ export class Orchestrator {
       approvalsMutated = true;
       decisionCard = {
         threadTitle: params.title,
+        brand: params.brand,
         question: params.question,
         optionLabel: params.optionLabel,
         rejectLabel: "Cancelar",
@@ -1360,7 +1847,7 @@ export class Orchestrator {
         chosen: false,
         rejected: false,
         actionType: "approve_action",
-        payload: { actionId: pending.id },
+        payload: { ...params.payload, actionId: pending.id, actionKind: params.kind },
       };
       results.push({
         action: params.kind,
@@ -1550,7 +2037,23 @@ export class Orchestrator {
             label: res.ok ? "Borrador creado en Gmail" : "No se pudo crear borrador",
             detail: res.text.slice(0, 200),
           });
-          if (res.text) followUpBlocks.push(res.text);
+          if (res.ok) {
+            cards.push({
+              type: "gmail",
+              status: "draft",
+              to: typeof p.to === "string" && p.to.trim() ? p.to.trim() : undefined,
+              subject:
+                typeof p.subject === "string" && p.subject.trim()
+                  ? p.subject.trim()
+                  : "(Sin asunto)",
+              body:
+                typeof p.body === "string" && p.body.trim()
+                  ? p.body.trim().slice(0, 1200)
+                  : undefined,
+            });
+          } else if (res.text) {
+            followUpBlocks.push(res.text);
+          }
           continue;
         }
 
@@ -1558,7 +2061,7 @@ export class Orchestrator {
           const to = typeof p.to === "string" ? p.to.trim() : "";
           const subject = typeof p.subject === "string" ? p.subject.trim() : "(respuesta)";
           const bodyPreview =
-            typeof p.body === "string" ? p.body.trim().slice(0, 140) : "";
+            typeof p.body === "string" ? p.body.trim().slice(0, 240) : "";
           const detailLines = [
             to ? `Para: ${to}` : "",
             `Asunto: ${subject}`,
@@ -1566,6 +2069,7 @@ export class Orchestrator {
           ].filter(Boolean);
           queueApproval({
             kind: action,
+            brand: "gmail",
             title: action === "gmail_reply" ? "Responder correo en Gmail" : "Enviar correo por Gmail",
             summary: `${to || "destinatario"} · ${subject}`,
             question: `¿Confirmás ${action === "gmail_reply" ? "enviar esta respuesta" : "enviar este correo"} desde tu Gmail?`,
@@ -1588,6 +2092,7 @@ export class Orchestrator {
             "Evento";
           const start = typeof p.start === "string" ? p.start.trim() : "";
           const end = typeof p.end === "string" ? p.end.trim() : "";
+          const location = typeof p.location === "string" ? p.location.trim() : "";
           const attendees = Array.isArray(p.attendees)
             ? p.attendees.map(String).filter(Boolean)
             : [];
@@ -1601,10 +2106,12 @@ export class Orchestrator {
             `Evento: ${evTitle}`,
             start ? `Inicio: ${start}` : "",
             end ? `Fin: ${end}` : "",
+            location ? `Ubicación: ${location}` : "",
             attendees.length > 0 ? `Invitados: ${attendees.join(", ")}` : "",
           ].filter(Boolean);
           queueApproval({
             kind: action,
+            brand: "calendar",
             title: `${verb} en Google Calendar`,
             summary: `${evTitle}${start ? ` (${start})` : ""}`,
             question: `¿Confirmás **${verb.toLowerCase()}** en tu Google Calendar?`,
@@ -1657,14 +2164,16 @@ export class Orchestrator {
               label: `MCP ${resolved.server.name}.${toolName}`,
               detail: res.text.slice(0, 200),
             });
-            if (res.text) {
-              followUpBlocks.push(
-                `**Resultado MCP (${resolved.server.name}.${toolName}):**\n${res.text.slice(0, 1800)}`,
-              );
-            }
+            mcpOutputs.push({
+              server: resolved.server.name,
+              tool: toolName,
+              ok: res.ok,
+              text: res.text,
+            });
           } else {
             queueApproval({
               kind: "mcp_call",
+              brand: "mcp",
               title: `MCP · ${resolved.server.name}.${toolName}`,
               summary: `Ejecutar ${toolName} en ${resolved.server.name}`,
               question: `¿Permitís ejecutar la herramienta de escritura \`${toolName}\` en el servidor MCP **${resolved.server.name}**?`,
@@ -2281,6 +2790,8 @@ export class Orchestrator {
       decisionCard,
       followUpText:
         followUpBlocks.length > 0 ? followUpBlocks.join("\n\n") : undefined,
+      mcpOutputs,
+      cards,
     };
   }
 
@@ -2736,9 +3247,17 @@ export class Orchestrator {
   // ==================== DECISIONS & TOOL GATEWAY APPROVALS ====================
 
   async handleDecision(messageId: string): Promise<OrchestratorMessage | null> {
+    const existing = this.store
+      .listOrchestratorMessages(500)
+      .find((m) => m.id === messageId);
+    const isAsyncApproval =
+      existing?.decisionCard?.actionType === "approve_action" ||
+      existing?.decisionCard?.actionType === "create_draft";
+
     const updated = this.store.markDecisionResolved(messageId, {
       chosen: true,
       rejected: false,
+      executing: isAsyncApproval,
     });
     if (!updated?.decisionCard) return null;
     this.events.emit({ type: "orchestrator.message.updated", data: updated });
@@ -2748,15 +3267,15 @@ export class Orchestrator {
       card.actionType === "approve_action" &&
       typeof card.payload?.actionId === "string"
     ) {
-      await this.approvePendingAction(card.payload.actionId);
+      await this.approvePendingAction(card.payload.actionId, messageId);
     } else if (card.actionType === "add_task" && card.payload) {
       const sourceRef =
         typeof card.payload.sourceRef === "string"
           ? card.payload.sourceRef
           : null;
-      const existing = sourceRef ? this.store.findTaskBySourceRef(sourceRef) : null;
+      const existingTask = sourceRef ? this.store.findTaskBySourceRef(sourceRef) : null;
       const task =
-        existing ??
+        existingTask ??
         this.store.createTask({
           title: String(card.payload.title ?? "Seguimiento"),
           notes: String(card.payload.notes ?? ""),
@@ -2776,12 +3295,38 @@ export class Orchestrator {
       });
       this.events.emit({ type: "orchestrator.message", data: ack });
     } else if (card.actionType === "create_draft" && card.payload && this.connectors) {
-      const res = await this.connectors.executeDraft(card.payload);
-      const ack = this.store.addOrchestratorMessage({
-        role: "bot",
-        text: res.ok ? `Borrador listo en Gmail.\n\n${res.text}` : `No se pudo crear el borrador: ${res.text}`,
-      });
-      this.events.emit({ type: "orchestrator.message", data: ack });
+      this.activityLabel = "Guardando borrador en Gmail…";
+      this.setMood("spawning");
+      this.emitRuntimeState();
+      try {
+        const res = await this.connectors.executeDraft(card.payload);
+        const resolvedMsg = this.store.markDecisionResolved(messageId, {
+          chosen: true,
+          rejected: false,
+          executing: false,
+          resultStatus: res.ok ? "ok" : "error",
+          resultSummary: res.ok
+            ? "Borrador guardado en Gmail"
+            : res.text.slice(0, 180),
+        });
+        if (resolvedMsg) {
+          this.events.emit({
+            type: "orchestrator.message.updated",
+            data: resolvedMsg,
+          });
+        }
+        if (!res.ok) {
+          const ack = this.store.addOrchestratorMessage({
+            role: "bot",
+            text: `No se pudo crear el borrador: ${res.text}`,
+          });
+          this.events.emit({ type: "orchestrator.message", data: ack });
+        }
+        this.setMood(res.ok ? "success" : "alert", 2400);
+      } finally {
+        this.activityLabel = null;
+        this.emitRuntimeState();
+      }
     } else if (
       card.actionType === "approve_thread" &&
       typeof card.payload?.threadId === "string"
@@ -2877,7 +3422,10 @@ export class Orchestrator {
     return updated;
   }
 
-  async approvePendingAction(actionId: string): Promise<PendingAction> {
+  async approvePendingAction(
+    actionId: string,
+    sourceMessageId?: string,
+  ): Promise<PendingAction> {
     const action = this.store.getPendingAction(actionId);
     if (!action) throw new Error(`Acción pendiente no encontrada: ${actionId}`);
     if (action.status !== "pending") return action;
@@ -2893,7 +3441,23 @@ export class Orchestrator {
     });
     this.events.emit({ type: "trace.updated", data: trace });
 
+    const progressLabel =
+      action.kind === "gcalendar_create"
+        ? "Creando evento en Google Calendar…"
+        : action.kind === "gcalendar_update"
+          ? "Actualizando evento en Google Calendar…"
+          : action.kind === "gcalendar_delete"
+            ? "Eliminando evento de Google Calendar…"
+            : action.kind === "gmail_send"
+              ? "Enviando correo por Gmail…"
+              : action.kind === "gmail_reply"
+                ? "Enviando respuesta por Gmail…"
+                : `Ejecutando ${action.title}…`;
+
     this.setMood("spawning");
+    this.activityLabel = progressLabel;
+    this.emitRuntimeState();
+
     const startedAt = Date.now();
     this.store.updatePendingAction(actionId, { status: "approved" });
     this.events.emit({
@@ -2901,7 +3465,13 @@ export class Orchestrator {
       data: this.store.listPendingActions(),
     });
 
-    const res = await this.connectors.executeApprovedAction(action);
+    let res: { ok: boolean; text: string };
+    try {
+      res = await this.connectors.executeApprovedAction(action);
+    } finally {
+      this.activityLabel = null;
+    }
+
     const updated = this.store.updatePendingAction(actionId, {
       status: res.ok ? "executed" : "error",
       resultText: res.text,
@@ -2911,13 +3481,52 @@ export class Orchestrator {
       data: this.store.listPendingActions(),
     });
 
-    const msg = this.store.addOrchestratorMessage({
-      role: "bot",
-      text: res.ok
-        ? `Confirmado: ejecuté **${action.title}**.\n\n${res.text}`
-        : `No se pudo completar **${action.title}**: ${res.text}`,
-    });
-    this.events.emit({ type: "orchestrator.message", data: msg });
+    const urlMatch = /https:\/\/[^\s<>)\]"']+/i.exec(res.text);
+    const extractedUrl = urlMatch?.[0]?.replace(/[.,;]+$/, "");
+
+    const cleanSuccessLabel =
+      action.kind === "gcalendar_create"
+        ? "Evento agendado en Google Calendar"
+        : action.kind === "gcalendar_update"
+          ? "Evento actualizado en Google Calendar"
+          : action.kind === "gcalendar_delete"
+            ? "Evento eliminado de Google Calendar"
+            : action.kind === "gmail_send"
+              ? "Correo enviado por Gmail"
+              : action.kind === "gmail_reply"
+                ? "Respuesta enviada por Gmail"
+                : `${action.title} completado`;
+
+    if (sourceMessageId) {
+      const updatedMsg = this.store.markDecisionResolved(sourceMessageId, {
+        chosen: true,
+        rejected: false,
+        executing: false,
+        resultStatus: res.ok ? "ok" : "error",
+        resultSummary: res.ok ? cleanSuccessLabel : res.text.slice(0, 220),
+        resultUrl: res.ok ? extractedUrl : undefined,
+      });
+      if (updatedMsg) {
+        this.events.emit({
+          type: "orchestrator.message.updated",
+          data: updatedMsg,
+        });
+      }
+    }
+
+    const isGoogleCardApproval =
+      Boolean(sourceMessageId) &&
+      (action.kind.startsWith("gcalendar_") || action.kind.startsWith("gmail_"));
+
+    if (!res.ok || !isGoogleCardApproval) {
+      const msg = this.store.addOrchestratorMessage({
+        role: "bot",
+        text: res.ok
+          ? `Listo: **${action.title}**.\n\n${res.text}`
+          : `No se pudo completar **${action.title}**: ${res.text}`,
+      });
+      this.events.emit({ type: "orchestrator.message", data: msg });
+    }
 
     this.store.addMemorySignal({
       kind: "approval",
@@ -3278,6 +3887,7 @@ export class Orchestrator {
           sessionId: thread.sessionId,
           cwd: opts.cwd,
           readOnly: opts.readOnly,
+          agyMcpAllowRules: this.connectors?.getAgyMcpAllowRules(),
           demoMode: this.runtime.demoMode,
           catalogs: this.models?.getCatalogs(),
           signal: abort.signal,

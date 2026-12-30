@@ -21,6 +21,7 @@ import {
 import {
   discoverLocalMcpServers,
   fetchMcpServerTools,
+  invokeAgyMcpTool,
   invokeMcpServerTool,
 } from "./mcp-client";
 
@@ -170,15 +171,10 @@ export class ConnectorManager {
 
     const startedAt = Date.now();
     try {
-      const mcpServer = conn.config.mcpServerId
-        ? this.store.getMcpServer(conn.config.mcpServerId)
-        : null;
-
       if (id === "gcalendar") {
         const res = await syncGoogleCalendar(conn, {
           demoMode: this.runtime.demoMode,
           cwd: this.runtime.orchestratorDir,
-          mcpServer,
         });
         if (this.store.isClosed()) return null;
         this.store.setConnectorSnapshot("calendar", {
@@ -217,7 +213,6 @@ export class ConnectorManager {
       const res = await syncGmail(conn, {
         demoMode: this.runtime.demoMode,
         cwd: this.runtime.orchestratorDir,
-        mcpServer,
       });
       if (this.store.isClosed()) return null;
       this.store.setConnectorSnapshot("gmail", {
@@ -301,6 +296,82 @@ export class ConnectorManager {
     });
   }
 
+  /**
+   * Automatically imports enabled MCP servers configured in `agy` and refreshes
+   * their tool catalogs so the agent can use them immediately across providers.
+   */
+  async syncAgyMcpServers(): Promise<McpServerState[]> {
+    if (this.store.isClosed()) return [];
+    const discovered = await this.discoverLocalMcp();
+    const agyEntries = discovered.filter((d) => d.source === "agy");
+
+    const toRefresh: string[] = [];
+    for (const entry of agyEntries) {
+      const existing = this.store.findMcpServerByName(entry.name);
+      if (!existing) {
+        const created = this.store.createMcpServer({
+          name: entry.name,
+          transport: entry.transport,
+          url: entry.url,
+          command: entry.command,
+          args: entry.args,
+          enabled: true,
+          autoApproveReadOnly: true,
+        });
+        toRefresh.push(created.id);
+      } else {
+        const changed =
+          existing.transport !== entry.transport ||
+          existing.url !== entry.url ||
+          existing.command !== entry.command ||
+          JSON.stringify(existing.args) !== JSON.stringify(entry.args);
+        if (changed) {
+          this.store.updateMcpServer(existing.id, {
+            transport: entry.transport,
+            url: entry.url,
+            command: entry.command,
+            args: entry.args,
+          });
+        }
+        if (existing.enabled) {
+          toRefresh.push(existing.id);
+        }
+      }
+    }
+
+    if (toRefresh.length > 0 && !this.store.isClosed()) {
+      this.events.emit({
+        type: "mcp.updated",
+        data: this.store.listMcpServers(),
+      });
+      if (!this.runtime.demoMode) {
+        await Promise.all(
+          toRefresh.map((id) => this.refreshMcpServer(id).catch(() => null)),
+        );
+      }
+    }
+
+    return this.store.listMcpServers();
+  }
+
+  /**
+   * Builds `agy` `--settings` permission allow rules for all enabled read-only
+   * MCP tools so headless `agy` orchestrator and thread turns can invoke them
+   * directly without auto-denying read operations.
+   */
+  getAgyMcpAllowRules(): string[] {
+    const rules = new Set<string>();
+    for (const srv of this.store.listMcpServers()) {
+      if (!srv.enabled || !srv.autoApproveReadOnly) continue;
+      for (const tool of srv.tools) {
+        if (tool.readOnlyHint) {
+          rules.add(`mcp(${srv.name}/${tool.name})`);
+        }
+      }
+    }
+    return Array.from(rules);
+  }
+
   async refreshMcpServer(id: string): Promise<McpServerState | null> {
     if (this.store.isClosed()) return null;
     const inflight = this.refreshingMcp.get(id);
@@ -332,7 +403,10 @@ export class ConnectorManager {
         return updated;
       } catch (err) {
         if (this.store.isClosed()) return null;
-        const msg = err instanceof Error ? err.message : String(err);
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const msg = /401|403|unauthorized/i.test(rawMsg)
+          ? "Requiere iniciar sesión / autenticar este servidor MCP en agy (HTTP 401/403)."
+          : rawMsg;
         const updated = this.store.updateMcpServer(id, {
           status: "err",
           lastError: msg.slice(0, 280),
@@ -355,9 +429,19 @@ export class ConnectorManager {
     serverRef: string,
     toolName: string,
   ): { server: McpServerState; tool: McpToolInfo | null } | null {
+    const refLower = serverRef.trim().toLowerCase();
+    const all = this.store.listMcpServers();
     const srv =
       this.store.getMcpServer(serverRef) ??
-      this.store.findMcpServerByName(serverRef);
+      this.store.findMcpServerByName(serverRef) ??
+      all.find((s) => {
+        const nameLower = s.name.toLowerCase();
+        return (
+          nameLower.endsWith(`_${refLower}`) ||
+          nameLower.startsWith(`${refLower}_`)
+        );
+      }) ??
+      null;
     if (!srv) return null;
     const tool =
       srv.tools.find((t) => t.name === toolName) ??
@@ -398,7 +482,24 @@ export class ConnectorManager {
 
     const startedAt = Date.now();
     try {
-      const res = await invokeMcpServerTool(server, toolName, args);
+      let res: { text: string; isError: boolean };
+      try {
+        res = await invokeMcpServerTool(server, toolName, args);
+      } catch (directErr) {
+        const directMsg =
+          directErr instanceof Error ? directErr.message : String(directErr);
+        if (
+          /401|403|unauthorized/i.test(directMsg) &&
+          !this.runtime.demoMode &&
+          Bun.which("agy")
+        ) {
+          res = await invokeAgyMcpTool(server.name, toolName, args, {
+            cwd: this.runtime.orchestratorDir,
+          });
+        } else {
+          throw directErr;
+        }
+      }
       if (this.store.isClosed()) {
         return { ok: !res.isError, text: res.text, serverName: server.name };
       }
@@ -427,9 +528,7 @@ export class ConnectorManager {
   // ==================== GOVERNED ACTION EXECUTION ====================
 
   async executeDraft(payload: Record<string, unknown>): Promise<{ ok: boolean; text: string }> {
-    const gmail = this.store.getConnector("gmail");
     return executeGoogleAction("gmail_draft", payload, {
-      transport: gmail?.transport ?? "claude_mcp",
       demoMode: this.runtime.demoMode,
       cwd: this.runtime.orchestratorDir,
     });
@@ -452,7 +551,6 @@ export class ConnectorManager {
       : "gmail";
     const conn = this.store.getConnector(connectorId);
     const res = await executeGoogleAction(action.kind, action.payload, {
-      transport: conn?.transport ?? "claude_mcp",
       demoMode: this.runtime.demoMode,
       cwd: this.runtime.orchestratorDir,
     });
@@ -476,7 +574,7 @@ export class ConnectorManager {
     const connSummary = connectors
       .map(
         (c) =>
-          `${c.name} [${c.enabled ? `${c.status} · ${c.transport}` : "desactivado"}]: ${c.summary}`,
+          `${c.name} [${c.enabled ? `${c.status} · agy` : "desactivado"}]: ${c.summary}`,
       )
       .join(" | ");
     lines.push(`Conectores: ${connSummary}`);
@@ -520,11 +618,15 @@ export class ConnectorManager {
     if (mcpServers.length > 0) {
       const mcpLines = mcpServers.map((s) => {
         if (s.tools.length === 0) return `${s.name} (${s.transport}, sin herramientas sincronizadas)`;
-        const toolList = s.tools
-          .slice(0, 14)
+        const ordered = [
+          ...s.tools.filter((t) => t.readOnlyHint),
+          ...s.tools.filter((t) => !t.readOnlyHint),
+        ];
+        const toolList = ordered
+          .slice(0, 24)
           .map((t) => `${t.name}${t.readOnlyHint ? "" : "*"}`)
           .join(", ");
-        const extra = s.tools.length > 14 ? ` (+${s.tools.length - 14})` : "";
+        const extra = ordered.length > 24 ? ` (+${ordered.length - 24})` : "";
         return `${s.name}: ${toolList}${extra}`;
       });
       lines.push(

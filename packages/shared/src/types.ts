@@ -129,14 +129,21 @@ export interface AgentThread {
   chat: ThreadChatEntry[];
 }
 
+export type DecisionCardBrand = "gmail" | "calendar" | "mcp" | "github";
+
 export interface DecisionCard {
   threadTitle: string;
   question: string;
   optionLabel: string;
   rejectLabel?: string;
   detailLines?: string[];
+  brand?: DecisionCardBrand;
   chosen: boolean;
   rejected?: boolean;
+  executing?: boolean;
+  resultStatus?: "ok" | "error";
+  resultSummary?: string;
+  resultUrl?: string;
   actionType:
     | "spawn_fix"
     | "approve_thread"
@@ -146,6 +153,79 @@ export interface DecisionCard {
     | "custom";
   payload?: Record<string, unknown>;
 }
+
+export interface UiGmailCard {
+  type: "gmail";
+  status?: "draft" | "pending" | "sent" | "inbox" | "summary";
+  to?: string;
+  from?: string;
+  subject: string;
+  body?: string;
+  date?: string;
+  url?: string;
+}
+
+export interface UiCalendarCard {
+  type: "calendar";
+  status?: "upcoming" | "pending" | "created" | "updated" | "deleted";
+  title: string;
+  start: string;
+  end?: string;
+  allDay?: boolean;
+  location?: string;
+  attendees?: string[];
+  meetLink?: string;
+  calendarName?: string;
+  notes?: string;
+}
+
+export interface UiSearchItem {
+  title: string;
+  price?: string;
+  originalPrice?: string;
+  subtitle?: string;
+  source?: string;
+  badge?: string;
+  url?: string;
+  image?: string;
+}
+
+export interface UiSearchCard {
+  type: "search";
+  title?: string;
+  source?: string;
+  query?: string;
+  items: UiSearchItem[];
+}
+
+export interface UiMetricItem {
+  label: string;
+  value: string;
+  delta?: string;
+  tone?: "neutral" | "ok" | "warn" | "err";
+}
+
+export interface UiMetricsCard {
+  type: "metrics";
+  title: string;
+  subtitle?: string;
+  icon?: "health" | "finance" | "dev" | "calendar" | "gmail" | "spark";
+  metrics: UiMetricItem[];
+}
+
+export interface UiWidgetCard {
+  type: "widget";
+  title?: string;
+  html: string;
+  height?: number;
+}
+
+export type UiCard =
+  | UiGmailCard
+  | UiCalendarCard
+  | UiSearchCard
+  | UiMetricsCard
+  | UiWidgetCard;
 
 export interface OrchestratorActionResult {
   action: string;
@@ -191,6 +271,7 @@ export interface OrchestratorMessage {
   decisionCard?: DecisionCard;
   actions?: OrchestratorActionResult[];
   mobileCard?: MobileInstallCard;
+  cards?: UiCard[];
   createdAt: string;
 }
 
@@ -305,7 +386,7 @@ export interface PersonalTask {
 // ==================== BLOCK 4B: CONNECTORS, MCP BRIDGE & APPROVALS ====================
 
 export type ConnectorId = "gcalendar" | "gmail";
-export type ConnectorTransport = "claude_mcp" | "agy_plugin" | "ics" | "mcp";
+export type ConnectorTransport = "agy_plugin";
 export type ConnectorHealth = "ok" | "warn" | "err" | "disabled" | "syncing";
 
 export interface ConnectorConfig {
@@ -357,7 +438,7 @@ export interface McpServerState {
 }
 
 export interface DiscoveredMcpServer {
-  source: "agy" | "claude";
+  source: "agy" | "local";
   name: string;
   transport: McpTransport;
   url: string | null;
@@ -495,6 +576,7 @@ export interface QueuedMessageItem {
 
 export interface RuntimeState {
   orchestratorBusy: boolean;
+  activityLabel?: string | null;
   orchestratorQueueLength: number;
   queuedOrchestratorMessages: QueuedMessageItem[];
   activeThreadIds: string[];

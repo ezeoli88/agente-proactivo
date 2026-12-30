@@ -477,6 +477,9 @@ export function App() {
           onRefreshMcpServer={async (id) => {
             await daemonApi.refreshMcpServer(id);
           }}
+          onSyncAgyMcpServers={async () => {
+            await daemonApi.syncAgyMcpServers();
+          }}
           onDiscoverMcpServers={async () => {
             const res = await daemonApi.discoverMcpServers();
             return res.discovered;

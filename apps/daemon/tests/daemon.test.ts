@@ -16,6 +16,7 @@ import { ConnectorManager } from "../src/connectors/manager";
 import {
   inferToolReadOnly,
   parseAgyMcpListOutput,
+  parseAgyPluginListOutput,
 } from "../src/connectors/mcp-client";
 import { Store } from "../src/db";
 import { EventHub } from "../src/events";
@@ -28,6 +29,7 @@ import {
 import { DreamingEngine, parseMemoryUpdates } from "../src/memory/dreaming";
 import { MemoryStore } from "../src/memory/store";
 import {
+  buildMcpContinuationPrompt,
   isAllowedApprovalCommand,
   Orchestrator,
   parseOrchestratorDirectives,
@@ -1241,6 +1243,20 @@ describe("MCP Bridge client & governance", () => {
   test("classifies read-only vs mutating MCP tools conservatively and parses agy mcp list", () => {
     expect(inferToolReadOnly("get_watch_summary")).toBe(true);
     expect(inferToolReadOnly("list_events")).toBe(true);
+    expect(inferToolReadOnly("sequentialthinking")).toBe(true);
+    expect(inferToolReadOnly("chrome_status")).toBe(true);
+    expect(inferToolReadOnly("chrome_list_tabs")).toBe(true);
+    expect(inferToolReadOnly("chrome_fetch_pages")).toBe(true);
+    expect(inferToolReadOnly("chrome_read_feed")).toBe(true);
+    expect(inferToolReadOnly("chrome_get_page_text")).toBe(true);
+    expect(inferToolReadOnly("chrome_open_tab")).toBe(true);
+    expect(inferToolReadOnly("chrome_close_managed_tabs")).toBe(true);
+    expect(inferToolReadOnly("gemini_search_docs")).toBe(true);
+    expect(inferToolReadOnly("chrome_click")).toBe(false);
+    expect(inferToolReadOnly("chrome_type")).toBe(false);
+    expect(inferToolReadOnly("chrome_evaluate")).toBe(false);
+    expect(inferToolReadOnly("chrome_close_tab")).toBe(false);
+    expect(inferToolReadOnly("chrome_batch")).toBe(false);
     expect(inferToolReadOnly("log_meal")).toBe(false);
     expect(inferToolReadOnly("delete_vaccine")).toBe(false);
     expect(inferToolReadOnly("custom_op", { readOnlyHint: true })).toBe(true);
@@ -1248,10 +1264,26 @@ describe("MCP Bridge client & governance", () => {
       false,
     );
 
+    const parsedPlugins = parseAgyPluginListOutput(
+      [
+        "Installed plugins:",
+        "- agy-chrome (enabled, 2.0.0)",
+        "    Components: 1 skill, 1 rule, 1 MCP server",
+        "- disabled-plugin (disabled, 1.0.0)",
+        "    Components: 1 MCP server",
+        "- gmail (enabled, 0.0.10)",
+        "    Components: 1 skill",
+        "- gemini-api (enabled, 2.16.0)",
+        "    Components: 6 skills, 1 MCP server",
+      ].join("\n"),
+    );
+    expect(parsedPlugins).toEqual(["agy-chrome", "gemini-api"]);
+
     const parsed = parseAgyMcpListOutput(
       [
         "NAME                 TYPE   STATUS   COMMAND/URL",
         "rutina               http   enabled  https://rutina.ezeo-cloud.workers.dev/mcp",
+        "disabled-srv         http   disabled https://example.com/disabled",
         "sequential-thinking  stdio  enabled  npx -y @modelcontextprotocol/server-sequential-thinking",
       ].join("\n"),
     );
@@ -1267,6 +1299,74 @@ describe("MCP Bridge client & governance", () => {
       command: "npx",
       args: ["-y", "@modelcontextprotocol/server-sequential-thinking"],
     });
+
+    // agy command includes read-only MCP allow rules via --settings
+    const agyCmd = buildProviderCommand({
+      provider: "agy",
+      model: "Gemini Neon",
+      effort: "high",
+      prompt: "hola",
+      readOnly: true,
+      agyMcpAllowRules: ["mcp(docs-langchain/search_docs_by_lang_chain)"],
+    });
+    const settingsIdx = agyCmd.args.indexOf("--settings");
+    expect(settingsIdx).toBeGreaterThan(-1);
+    expect(JSON.parse(agyCmd.args[settingsIdx + 1])).toEqual({
+      permissions: { allow: ["mcp(docs-langchain/search_docs_by_lang_chain)"] },
+    });
+  });
+
+  test("locks Gmail & Google Calendar strictly to agy_plugin and syncs agy MCPs via /api/mcp/sync-agy", async () => {
+    const { app, store, cleanup } = makeTestEnv();
+    try {
+      const connectors = store.listConnectors();
+      expect(connectors.map((c) => c.transport)).toEqual([
+        "agy_plugin",
+        "agy_plugin",
+      ]);
+
+      const syncRes = await app.request("/api/mcp/sync-agy", { method: "POST" });
+      expect(syncRes.status).toBe(200);
+      const body = (await syncRes.json()) as {
+        servers: Array<{ name: string; transport: string; url: string | null }>;
+      };
+      expect(body.servers.some((s) => s.name === "rutina")).toBe(true);
+
+      const contPrompt = buildMcpContinuationPrompt({
+        userText: "precio de la play 5",
+        outputs: [
+          {
+            server: "agy-chrome_agy-chrome",
+            tool: "chrome_get_page_text",
+            ok: true,
+            text: "PlayStation 5 Slim 1TB $1.299.999",
+          },
+        ],
+        round: 1,
+        maxRounds: 4,
+        includeUserContext: true,
+      });
+      expect(contPrompt).toContain("Pedido original del usuario");
+      expect(contPrompt).toContain("PlayStation 5 Slim");
+      expect(contPrompt).toContain("NUNCA pegues JSON crudo");
+
+      const finalRoundPrompt = buildMcpContinuationPrompt({
+        userText: "precio de la play 5",
+        outputs: [
+          {
+            server: "agy-chrome_agy-chrome",
+            tool: "chrome_close_managed_tabs",
+            ok: true,
+            text: '{"closed":1}',
+          },
+        ],
+        round: 4,
+        maxRounds: 4,
+      });
+      expect(finalRoundPrompt).toContain("NO emitas más");
+    } finally {
+      cleanup();
+    }
   });
 
   test("connects to a real Streamable HTTP MCP server, discovers tools, runs read-only calls directly, and gates writes behind approval", async () => {
@@ -1639,5 +1739,64 @@ describe("Personal Inbox, Life Domains, Personal Memory, Briefing & Approvals", 
     expect(tick3.tasksReminded).toBe(1);
 
     cleanup();
+  });
+
+  test("parses <ui_card> & <ui_widget>, sanitizes streaming & unsafe URLs, persists cards in SQLite, and brands Gmail approvals", () => {
+    const { store, cleanup } = makeTestEnv();
+    try {
+      const raw = [
+        "Encontré estas opciones para la PlayStation 5:",
+        '<ui_card>{"type":"search","title":"PlayStation 5 · Mercado Libre","source":"Mercado Libre","items":[{"title":"Sony PS5 Slim 1TB","price":"$ 1.299.999","badge":"Mejor precio","url":"https://mercadolibre.com.ar/ps5"},{"title":"Link inseguro","url":"javascript:alert(1)"}]}</ui_card>',
+        '<ui_card>{"type":"gmail","status":"draft","to":"ana@ejemplo.com","subject":"Propuesta","body":"Te paso los detalles."}</ui_card>',
+        '<ui_card>{"type":"calendar","status":"upcoming","title":"Turno flebólogo","start":"2027-01-05T11:00:00-03:00","end":"2027-01-05T12:00:00-03:00","location":"Castelar"}</ui_card>',
+        '<ui_widget title="Calculadora de cuotas" height="240"><div><b>12 cuotas</b></div></ui_widget>',
+      ].join("\n");
+
+      const parsed = parseOrchestratorDirectives(raw);
+      expect(parsed.replyText).toBe("Encontré estas opciones para la PlayStation 5:");
+      expect(parsed.uiCards).toHaveLength(4);
+      expect(parsed.uiCards[0].type).toBe("search");
+      if (parsed.uiCards[0].type === "search") {
+        expect(parsed.uiCards[0].items[0].url).toBe("https://mercadolibre.com.ar/ps5");
+        expect(parsed.uiCards[0].items[1].url).toBeUndefined();
+      }
+      expect(parsed.uiCards[1]).toMatchObject({
+        type: "gmail",
+        status: "draft",
+        to: "ana@ejemplo.com",
+      });
+      expect(parsed.uiCards[2]).toMatchObject({
+        type: "calendar",
+        title: "Turno flebólogo",
+      });
+      expect(parsed.uiCards[3]).toMatchObject({
+        type: "widget",
+        title: "Calculadora de cuotas",
+        height: 240,
+      });
+
+      // Streaming sanitizer hides partial <ui_card and <ui_widget tags cleanly
+      expect(
+        sanitizeStreamingOrchestratorText('Aquí va:\n<ui_card>{"type":"search"'),
+      ).toBe("Aquí va:");
+      expect(
+        sanitizeStreamingOrchestratorText('Mirá:\n<ui_widget title="Grafico"><div>'),
+      ).toBe("Mirá:");
+
+      // Persists and reloads cards from SQLite
+      const saved = store.addOrchestratorMessage({
+        role: "bot",
+        text: parsed.replyText,
+        cards: parsed.uiCards,
+      });
+      const reloaded = store.listOrchestratorMessages().find((m) => m.id === saved.id);
+      expect(reloaded?.cards).toHaveLength(4);
+      expect(reloaded?.cards?.[3]).toMatchObject({
+        type: "widget",
+        title: "Calculadora de cuotas",
+      });
+    } finally {
+      cleanup();
+    }
   });
 });

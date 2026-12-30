@@ -56,19 +56,22 @@ const PALETTES: Record<SphereFinish, MiniPalette> = {
 export function MiniSphereThinking({
   finish,
   name,
+  label,
 }: {
   finish: SphereFinish;
   name: string;
+  label?: string | null;
 }) {
   const pal = PALETTES[finish] ?? PALETTES.obsidiana;
   const gradId = `mini-sphere-grad-${finish}`;
+  const statusText = label?.trim() || "Pensando…";
 
   return (
     <div
       className="thinking-indicator msg-enter"
       role="status"
-      aria-label={`${name} está pensando`}
-      title={`${name} está pensando`}
+      aria-label={`${name}: ${statusText}`}
+      title={`${name}: ${statusText}`}
     >
       <div className="mini-sphere-stage">
         <svg
@@ -127,6 +130,7 @@ export function MiniSphereThinking({
           </g>
         </svg>
       </div>
+      <span className="thinking-label">{statusText}</span>
     </div>
   );
 }

@@ -53,6 +53,7 @@ import {
   type TaskPriority,
   type TaskSource,
   type TaskStatus,
+  type UiCard,
   type ThemeMode,
   type ThreadChatEntry,
   type ThreadStatus,
@@ -220,7 +221,7 @@ export class Store {
         name TEXT NOT NULL,
         description TEXT NOT NULL DEFAULT '',
         enabled INTEGER NOT NULL DEFAULT 1,
-        transport TEXT NOT NULL DEFAULT 'claude_mcp',
+        transport TEXT NOT NULL DEFAULT 'agy_plugin',
         status TEXT NOT NULL DEFAULT 'disabled',
         sync_interval_ms INTEGER NOT NULL DEFAULT 1800000,
         last_sync_at TEXT,
@@ -417,6 +418,11 @@ export class Store {
         "ALTER TABLE orchestrator_messages ADD COLUMN mobile_card_json TEXT;",
       );
     }
+    if (!msgCols.has("cards_json")) {
+      this.db.exec(
+        "ALTER TABLE orchestrator_messages ADD COLUMN cards_json TEXT;",
+      );
+    }
 
     const goalCols = this.getTableColumns("goals");
     if (!goalCols.has("domain")) {
@@ -530,11 +536,7 @@ export class Store {
   }
 
   private ensureDefaultConnectors(): void {
-    const defaultTransport: ConnectorTransport = Bun.which("claude")
-      ? "claude_mcp"
-      : Bun.which("agy")
-        ? "agy_plugin"
-        : "claude_mcp";
+    const defaultTransport: ConnectorTransport = "agy_plugin";
 
     const seeds: Array<{
       id: ConnectorId;
@@ -548,21 +550,20 @@ export class Store {
         id: "gcalendar",
         name: "Google Calendar",
         description:
-          "Agenda de hoy y próximos 7 días, alertas de reuniones próximas y conflictos horarios.",
+          "Agenda de hoy y próximos 7 días vía agy, alertas de reuniones próximas y conflictos horarios.",
         transport: defaultTransport,
         syncIntervalMs: 1_800_000,
-        config: { lookaheadDays: 7, icsUrl: null, mcpServerId: null },
+        config: { lookaheadDays: 7 },
       },
       {
         id: "gmail",
         name: "Gmail",
         description:
-          "Correos sin leer/importantes, detección de turnos/vencimientos y borradores seguros.",
+          "Correos sin leer/importantes vía agy, detección de turnos/vencimientos y borradores seguros.",
         transport: defaultTransport,
         syncIntervalMs: 1_800_000,
         config: {
           gmailQuery: "is:unread newer_than:3d -category:promotions -category:social",
-          mcpServerId: null,
         },
       },
     ];
@@ -588,6 +589,13 @@ export class Store {
           );
       }
     }
+
+    // Migrate any legacy non-agy Google connectors to agy_plugin
+    this.db
+      .query(
+        "UPDATE connectors SET transport = 'agy_plugin' WHERE id IN ('gcalendar', 'gmail') AND transport != 'agy_plugin'",
+      )
+      .run();
   }
 
   /**
@@ -956,6 +964,9 @@ export class Store {
       mobileCard: r.mobile_card_json
         ? (JSON.parse(String(r.mobile_card_json)) as MobileInstallCard)
         : undefined,
+      cards: r.cards_json
+        ? (JSON.parse(String(r.cards_json)) as UiCard[])
+        : undefined,
       createdAt: String(r.created_at),
     }));
   }
@@ -970,14 +981,15 @@ export class Store {
     decisionCard?: DecisionCard;
     actions?: OrchestratorActionResult[];
     mobileCard?: MobileInstallCard;
+    cards?: UiCard[];
   }): OrchestratorMessage {
     const id = `om_${randomUUID().slice(0, 8)}`;
     const createdAt = nowIso();
     this.db
       .query(
         `INSERT INTO orchestrator_messages
-         (id, role, text, follow_up_text, thread_id, goal_id, surface, decision_card_json, actions_json, mobile_card_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, role, text, follow_up_text, thread_id, goal_id, surface, decision_card_json, actions_json, mobile_card_json, cards_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -992,6 +1004,9 @@ export class Store {
           ? JSON.stringify(input.actions)
           : null,
         input.mobileCard ? JSON.stringify(input.mobileCard) : null,
+        input.cards && input.cards.length > 0
+          ? JSON.stringify(input.cards)
+          : null,
         createdAt,
       );
 
@@ -1006,6 +1021,7 @@ export class Store {
       decisionCard: input.decisionCard,
       actions: input.actions && input.actions.length > 0 ? input.actions : undefined,
       mobileCard: input.mobileCard,
+      cards: input.cards && input.cards.length > 0 ? input.cards : undefined,
       createdAt,
     };
   }
@@ -1016,7 +1032,14 @@ export class Store {
 
   markDecisionResolved(
     messageId: string,
-    state: { chosen?: boolean; rejected?: boolean },
+    state: {
+      chosen?: boolean;
+      rejected?: boolean;
+      executing?: boolean;
+      resultStatus?: "ok" | "error";
+      resultSummary?: string;
+      resultUrl?: string;
+    },
   ): OrchestratorMessage | null {
     const msg = this.listOrchestratorMessages(500).find(
       (m) => m.id === messageId,
@@ -1026,6 +1049,13 @@ export class Store {
       ...msg.decisionCard,
       chosen: state.chosen ?? msg.decisionCard.chosen,
       rejected: state.rejected ?? msg.decisionCard.rejected,
+      executing:
+        state.executing !== undefined
+          ? state.executing
+          : msg.decisionCard.executing,
+      resultStatus: state.resultStatus ?? msg.decisionCard.resultStatus,
+      resultSummary: state.resultSummary ?? msg.decisionCard.resultSummary,
+      resultUrl: state.resultUrl ?? msg.decisionCard.resultUrl,
     };
     this.db
       .query(
@@ -1747,13 +1777,13 @@ export class Store {
       config = {};
     }
     const id = String(r.id);
-    const transport = String(r.transport ?? "claude_mcp");
+    const transport = String(r.transport ?? "agy_plugin");
     return {
       id: isConnectorId(id) ? id : "gcalendar",
       name: String(r.name),
       description: String(r.description ?? ""),
       enabled: Boolean(r.enabled),
-      transport: isConnectorTransport(transport) ? transport : "claude_mcp",
+      transport: isConnectorTransport(transport) ? transport : "agy_plugin",
       status: String(r.status ?? "disabled") as ConnectorHealth,
       syncIntervalMs: Math.max(60_000, Number(r.sync_interval_ms ?? 1_800_000)),
       lastSyncAt: r.last_sync_at ? String(r.last_sync_at) : null,
