@@ -3,20 +3,33 @@ import type {
   AgentSchedule,
   AgentThread,
   BotConfig,
+  ConnectorConfig,
+  ConnectorId,
+  ConnectorState,
+  ConnectorTransport,
   DaemonEvent,
   DaemonSnapshot,
+  DiscoveredMcpServer,
   EffortLevel,
   GoalStatus,
+  LifeDomain,
+  McpServerState,
+  McpTransport,
   MemoryFile,
   MemoryFileName,
   ModelCatalogMap,
   OrchestratorMessage,
+  PendingAction,
+  PersonalContextSnapshot,
+  PersonalTask,
   ProviderId,
   RemoteAccessInfo,
   RuntimeState,
   ScheduleAction,
   ScheduleKind,
   SurfaceId,
+  TaskPriority,
+  TaskStatus,
   WatchedTarget,
 } from "@agente-proactivo/shared";
 
@@ -142,6 +155,7 @@ export const daemonApi = {
     title: string;
     description?: string;
     successCriteria?: string;
+    domain?: LifeDomain;
     repo?: string | null;
     cadenceMinutes?: number;
   }) =>
@@ -156,6 +170,7 @@ export const daemonApi = {
       title: string;
       description: string;
       successCriteria: string;
+      domain: LifeDomain;
       repo: string | null;
       status: GoalStatus;
       progressNote: string;
@@ -174,6 +189,128 @@ export const daemonApi = {
     request<{ ok: boolean; goal: AgentGoal }>(`/api/goals/${id}/run`, {
       method: "POST",
     }),
+
+  // Personal Inbox Tasks
+  createTask: (input: {
+    title: string;
+    notes?: string;
+    domain?: LifeDomain;
+    priority?: TaskPriority;
+    dueAt?: string | null;
+  }) =>
+    request<PersonalTask>("/api/tasks", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
+  updateTask: (
+    id: string,
+    patch: Partial<{
+      title: string;
+      notes: string;
+      domain: LifeDomain;
+      priority: TaskPriority;
+      status: TaskStatus;
+      dueAt: string | null;
+    }>,
+  ) =>
+    request<PersonalTask>(`/api/tasks/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+
+  deleteTask: (id: string) =>
+    request<{ ok: boolean }>(`/api/tasks/${id}`, { method: "DELETE" }),
+
+  // Connectors & Briefings
+  updateConnector: (
+    id: ConnectorId,
+    patch: Partial<{
+      enabled: boolean;
+      transport: ConnectorTransport;
+      syncIntervalMs: number;
+      config: Partial<ConnectorConfig>;
+    }>,
+  ) =>
+    request<ConnectorState>(`/api/connectors/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+
+  syncConnector: (id: ConnectorId) =>
+    request<{
+      connector: ConnectorState | null;
+      personalContext: PersonalContextSnapshot;
+    }>(`/api/connectors/${id}/sync`, { method: "POST" }),
+
+  syncAllConnectors: () =>
+    request<{
+      connectors: ConnectorState[];
+      personalContext: PersonalContextSnapshot;
+    }>("/api/connectors/sync-all", { method: "POST" }),
+
+  runBriefingNow: () =>
+    request<{ ok: boolean }>("/api/connectors/briefing", { method: "POST" }),
+
+  // MCP Bridge
+  createMcpServer: (input: {
+    name: string;
+    transport: McpTransport;
+    url?: string | null;
+    command?: string | null;
+    args?: string[];
+    autoApproveReadOnly?: boolean;
+  }) =>
+    request<McpServerState>("/api/mcp", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
+  updateMcpServer: (
+    id: string,
+    patch: Partial<{
+      name: string;
+      url: string | null;
+      command: string | null;
+      args: string[];
+      enabled: boolean;
+      autoApproveReadOnly: boolean;
+    }>,
+  ) =>
+    request<McpServerState>(`/api/mcp/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+
+  deleteMcpServer: (id: string) =>
+    request<{ ok: boolean }>(`/api/mcp/${id}`, { method: "DELETE" }),
+
+  refreshMcpServer: (id: string) =>
+    request<McpServerState>(`/api/mcp/${id}/refresh`, { method: "POST" }),
+
+  discoverMcpServers: () =>
+    request<{ discovered: DiscoveredMcpServer[] }>("/api/mcp/discover", {
+      method: "POST",
+    }),
+
+  importMcpServer: (entry: {
+    name: string;
+    transport: McpTransport;
+    url?: string | null;
+    command?: string | null;
+    args?: string[];
+  }) =>
+    request<McpServerState>("/api/mcp/import", {
+      method: "POST",
+      body: JSON.stringify(entry),
+    }),
+
+  // Approvals
+  approvePendingAction: (id: string) =>
+    request<PendingAction>(`/api/approvals/${id}/approve`, { method: "POST" }),
+
+  rejectPendingAction: (id: string) =>
+    request<PendingAction>(`/api/approvals/${id}/reject`, { method: "POST" }),
 
   // Schedules
   createSchedule: (input: {
@@ -261,6 +398,12 @@ export const daemonApi = {
     request<OrchestratorMessage>(`/api/orchestrator/decisions/${messageId}`, {
       method: "POST",
     }),
+
+  rejectDecision: (messageId: string) =>
+    request<OrchestratorMessage>(
+      `/api/orchestrator/decisions/${messageId}/reject`,
+      { method: "POST" },
+    ),
 
   // Threads
   createThread: (title?: string, goalId?: string | null) =>

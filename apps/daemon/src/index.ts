@@ -1,5 +1,6 @@
 import type { ServerWebSocket } from "bun";
 import { buildRemoteAccessInfo, loadRuntimeConfig } from "./config";
+import { ConnectorManager } from "./connectors/manager";
 import { Store } from "./db";
 import { EventHub } from "./events";
 import { GitHubIdentityService } from "./github/identity";
@@ -44,6 +45,11 @@ store.reconcileConfigWithCatalogs(models.getCatalogs());
 
 const orchestrator = new Orchestrator(store, events, runtime, models, memory);
 const github = new GitHubIdentityService({ demoMode: runtime.demoMode });
+const connectors = new ConnectorManager(store, events, runtime);
+connectors.attachHandlers({
+  onCalendarAlert: (alert) => orchestrator.handleCalendarAlert(alert),
+  onGmailAlert: (alert) => orchestrator.handleGmailAlert(alert),
+});
 const dreaming = new DreamingEngine(
   store,
   memory,
@@ -60,6 +66,7 @@ const poller = new GitHubPoller(
 const scheduler = new AgentScheduler(store, {
   onScheduleDue: (sch) => orchestrator.handleScheduleExecution(sch),
   onGoalDue: (goal) => orchestrator.handleGoalReview(goal, "goal"),
+  onTaskDue: (task) => orchestrator.handleDueTask(task),
   onSchedulesUpdated: () =>
     events.emit({ type: "schedules.updated", data: store.listSchedules() }),
   onGoalsUpdated: () =>
@@ -68,6 +75,7 @@ const scheduler = new AgentScheduler(store, {
 orchestrator.attachServices({
   dreaming,
   github,
+  connectors,
   onScanGitHub: async () => {
     await poller.scanAll();
   },
@@ -79,6 +87,7 @@ const deps = {
   orchestrator,
   poller,
   github,
+  connectors,
   models,
   memory,
   dreaming,
@@ -154,6 +163,7 @@ const server = Bun.serve<WsClientData>({
 
 poller.start();
 scheduler.start();
+connectors.start();
 void github.getProfile().then((p) => {
   if (p.authenticated && p.login) {
     console.log(
@@ -184,6 +194,7 @@ if (runtime.demoMode) {
 }
 
 process.on("SIGINT", () => {
+  connectors.stop();
   scheduler.stop();
   poller.stop();
   server.stop();

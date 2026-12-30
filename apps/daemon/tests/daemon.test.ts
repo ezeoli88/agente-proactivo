@@ -3,6 +3,20 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isTailscaleIpv4 } from "../src/config";
+import {
+  checkCliEnvelopeErrors,
+  detectCalendarAlerts,
+  detectGmailAlerts,
+} from "../src/connectors/google-bridge";
+import {
+  detectCalendarConflicts,
+  parseIcsEvents,
+} from "../src/connectors/ics-parser";
+import { ConnectorManager } from "../src/connectors/manager";
+import {
+  inferToolReadOnly,
+  parseAgyMcpListOutput,
+} from "../src/connectors/mcp-client";
 import { Store } from "../src/db";
 import { EventHub } from "../src/events";
 import { GitHubIdentityService } from "../src/github/identity";
@@ -85,6 +99,11 @@ function makeTestEnv() {
     },
   });
   const orchestrator = new Orchestrator(store, events, runtime, models, memory);
+  const connectors = new ConnectorManager(store, events, runtime);
+  connectors.attachHandlers({
+    onCalendarAlert: (alert) => orchestrator.handleCalendarAlert(alert),
+    onGmailAlert: (alert) => orchestrator.handleGmailAlert(alert),
+  });
   const dreaming = new DreamingEngine(
     store,
     memory,
@@ -101,12 +120,13 @@ function makeTestEnv() {
   const scheduler = new AgentScheduler(store, {
     onScheduleDue: (sch) => orchestrator.handleScheduleExecution(sch),
     onGoalDue: (goal) => orchestrator.handleGoalReview(goal, "goal"),
+    onTaskDue: (task) => orchestrator.handleDueTask(task),
     onSchedulesUpdated: () =>
       events.emit({ type: "schedules.updated", data: store.listSchedules() }),
     onGoalsUpdated: () =>
       events.emit({ type: "goals.updated", data: store.listGoals() }),
   });
-  orchestrator.attachServices({ dreaming, github });
+  orchestrator.attachServices({ dreaming, github, connectors });
 
   const app = createHttpApp({
     store,
@@ -114,6 +134,7 @@ function makeTestEnv() {
     orchestrator,
     poller,
     github,
+    connectors,
     models,
     memory,
     dreaming,
@@ -122,6 +143,7 @@ function makeTestEnv() {
   });
 
   const cleanup = () => {
+    connectors.stop();
     orchestrator.activateKillSwitch();
     scheduler.stop();
     store.close();
@@ -136,6 +158,7 @@ function makeTestEnv() {
     dreaming,
     scheduler,
     orchestrator,
+    connectors,
     poller,
     app,
     cleanup,
@@ -1078,6 +1101,543 @@ describe("HTTP API & Orchestrator workflow", () => {
     expect(mobBody.replyMessage.mobileCard?.apkAvailable).toBe(true);
 
     unsub();
+    cleanup();
+  });
+});
+
+describe("Personal connectors, ICS parser & proactive alerts", () => {
+  test("parses unfolded ICS events, extracts Meet links, skips cancelled events, and detects overlaps", () => {
+    const ics = [
+      "BEGIN:VCALENDAR",
+      "X-WR-CALNAME:Ezequiel Personal",
+      "BEGIN:VEVENT",
+      "UID:ev-1",
+      "SUMMARY:Reunión de arquitectura",
+      "DTSTART:20261230T140000Z",
+      "DTEND:20261230T150000Z",
+      "DESCRIPTION:Link https://meet.google.com/abc-defg-hij",
+      "ATTENDEE:mailto:ana@ejemplo.com",
+      "END:VEVENT",
+      "BEGIN:VEVENT",
+      "UID:ev-2",
+      "SUMMARY:Turno médico",
+      "DTSTART:20261230T143000Z",
+      "DTEND:20261230T153000Z",
+      "LOCATION:Consultorio Belgrano",
+      "END:VEVENT",
+      "BEGIN:VEVENT",
+      "UID:ev-3",
+      "SUMMARY:Cancelado",
+      "STATUS:CANCELLED",
+      "DTSTART:20261230T160000Z",
+      "DTEND:20261230T170000Z",
+      "END:VEVENT",
+      "END:VCALENDAR",
+    ].join("\r\n");
+
+    const events = parseIcsEvents(ics, {
+      fromDate: new Date("2026-12-30T10:00:00Z"),
+      daysAhead: 3,
+    });
+    expect(events).toHaveLength(2);
+    expect(events[0].title).toBe("Reunión de arquitectura");
+    expect(events[0].meetLink).toBe("https://meet.google.com/abc-defg-hij");
+    expect(events[0].attendees).toEqual(["ana@ejemplo.com"]);
+    expect(events[0].calendarName).toBe("Ezequiel Personal");
+
+    const conflicts = detectCalendarConflicts(events);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0].eventA).toBe("Reunión de arquitectura");
+    expect(conflicts[0].eventB).toBe("Turno médico");
+  });
+
+  test("detects upcoming calendar alerts and high-signal Gmail alerts with deduplication", () => {
+    const now = new Date("2026-12-30T13:45:00Z");
+    const events = [
+      {
+        id: "ev-soon",
+        title: "Dentista",
+        start: "2026-12-30T14:00:00Z",
+        end: "2026-12-30T14:45:00Z",
+        allDay: false,
+        location: "Av. Santa Fe",
+        attendees: [],
+        meetLink: null,
+        calendarName: null,
+      },
+      {
+        id: "ev-far",
+        title: "Cena",
+        start: "2026-12-30T23:00:00Z",
+        end: "2026-12-31T01:00:00Z",
+        allDay: false,
+        location: null,
+        attendees: [],
+        meetLink: null,
+        calendarName: null,
+      },
+    ];
+    const seen = new Set<string>();
+    const firstCal = detectCalendarAlerts(events, [], seen, now);
+    expect(firstCal).toHaveLength(1);
+    expect(firstCal[0].title).toBe("Dentista");
+    for (const a of firstCal) seen.add(a.dedupKey);
+    expect(detectCalendarAlerts(events, [], seen, now)).toHaveLength(0);
+
+    const mails = [
+      {
+        id: "m1",
+        threadId: "t1",
+        from: "Banco <alertas@banco.example>",
+        subject: "Vencimiento tarjeta",
+        snippet: "Tu resumen vence el 5/1.",
+        date: now.toISOString(),
+        unread: true,
+        important: true,
+        needsReply: false,
+      },
+      {
+        id: "m2",
+        threadId: "t2",
+        from: "Promo <news@shop.example>",
+        subject: "50% off",
+        snippet: "Oferta semanal",
+        date: now.toISOString(),
+        unread: true,
+        important: false,
+        needsReply: false,
+      },
+    ];
+    const firstMail = detectGmailAlerts(mails, seen);
+    expect(firstMail).toHaveLength(1);
+    expect(firstMail[0].message.id).toBe("m1");
+    for (const a of firstMail) seen.add(a.dedupKey);
+    expect(detectGmailAlerts(mails, seen)).toHaveLength(0);
+
+    // Ensure headless CLI permission denials are surfaced as explicit errors
+    expect(
+      checkCliEnvelopeErrors(
+        JSON.stringify({
+          status: "SUCCESS",
+          response: "",
+          denied_actions: [{ action: "command", display_name: "Bash" }],
+        }),
+      ),
+    ).toContain("Permiso denegado");
+    expect(
+      checkCliEnvelopeErrors(
+        JSON.stringify({
+          permission_denials: [{ tool_name: "mcp__claude_ai_Gmail__search_threads" }],
+        }),
+      ),
+    ).toContain("Permiso MCP denegado");
+    expect(
+      checkCliEnvelopeErrors(JSON.stringify({ status: "SUCCESS", response: "{}" })),
+    ).toBeNull();
+  });
+});
+
+describe("MCP Bridge client & governance", () => {
+  test("classifies read-only vs mutating MCP tools conservatively and parses agy mcp list", () => {
+    expect(inferToolReadOnly("get_watch_summary")).toBe(true);
+    expect(inferToolReadOnly("list_events")).toBe(true);
+    expect(inferToolReadOnly("log_meal")).toBe(false);
+    expect(inferToolReadOnly("delete_vaccine")).toBe(false);
+    expect(inferToolReadOnly("custom_op", { readOnlyHint: true })).toBe(true);
+    expect(inferToolReadOnly("get_something", { readOnlyHint: false })).toBe(
+      false,
+    );
+
+    const parsed = parseAgyMcpListOutput(
+      [
+        "NAME                 TYPE   STATUS   COMMAND/URL",
+        "rutina               http   enabled  https://rutina.ezeo-cloud.workers.dev/mcp",
+        "sequential-thinking  stdio  enabled  npx -y @modelcontextprotocol/server-sequential-thinking",
+      ].join("\n"),
+    );
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]).toMatchObject({
+      name: "rutina",
+      transport: "http",
+      url: "https://rutina.ezeo-cloud.workers.dev/mcp",
+    });
+    expect(parsed[1]).toMatchObject({
+      name: "sequential-thinking",
+      transport: "stdio",
+      command: "npx",
+      args: ["-y", "@modelcontextprotocol/server-sequential-thinking"],
+    });
+  });
+
+  test("connects to a real Streamable HTTP MCP server, discovers tools, runs read-only calls directly, and gates writes behind approval", async () => {
+    const callsMade: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const mockMcp = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const body = (await req.json()) as {
+          id?: number;
+          method: string;
+          params?: Record<string, unknown>;
+        };
+        if (body.method === "initialize") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: {
+                protocolVersion: "2025-03-26",
+                capabilities: { tools: {} },
+                serverInfo: { name: "mock-rutina", version: "1.0.0" },
+              },
+            }),
+            {
+              headers: {
+                "Content-Type": "application/json",
+                "Mcp-Session-Id": "sess_mock_1",
+              },
+            },
+          );
+        }
+        if (body.method === "notifications/initialized") {
+          return new Response(null, { status: 204 });
+        }
+        if (body.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              tools: [
+                {
+                  name: "get_watch_summary",
+                  description: "Resumen diario de sueño y pasos",
+                  annotations: { readOnlyHint: true },
+                },
+                {
+                  name: "log_meal",
+                  description: "Registrar una comida",
+                  annotations: { readOnlyHint: false },
+                },
+              ],
+            },
+          });
+        }
+        if (body.method === "tools/call") {
+          const toolName = String(body.params?.name ?? "");
+          const toolArgs = (body.params?.arguments ?? {}) as Record<
+            string,
+            unknown
+          >;
+          callsMade.push({ name: toolName, args: toolArgs });
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text:
+                    toolName === "get_watch_summary"
+                      ? "Sueño: 7h 40m · Pasos: 8.420"
+                      : `Comida registrada: ${String(toolArgs.meal ?? "ok")}`,
+                },
+              ],
+            },
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: {} });
+      },
+    });
+
+    const { app, store, orchestrator, cleanup } = makeTestEnv();
+    try {
+      // 1. Register and refresh MCP server via HTTP API
+      const createRes = await app.request("/api/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "rutina",
+          transport: "http",
+          url: `http://127.0.0.1:${mockMcp.port}/mcp`,
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const created = (await createRes.json()) as { id: string };
+
+      const refreshRes = await app.request(`/api/mcp/${created.id}/refresh`, {
+        method: "POST",
+      });
+      expect(refreshRes.status).toBe(200);
+      const refreshed = (await refreshRes.json()) as {
+        status: string;
+        tools: Array<{ name: string; readOnlyHint: boolean }>;
+      };
+      expect(refreshed.status).toBe("ok");
+      expect(refreshed.tools).toHaveLength(2);
+      expect(
+        refreshed.tools.find((t) => t.name === "get_watch_summary")
+          ?.readOnlyHint,
+      ).toBe(true);
+      expect(
+        refreshed.tools.find((t) => t.name === "log_meal")?.readOnlyHint,
+      ).toBe(false);
+
+      // 2. Direct read-only call via HTTP API succeeds
+      const readCall = await app.request(`/api/mcp/${created.id}/call`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tool: "get_watch_summary", args: {} }),
+      });
+      expect(readCall.status).toBe(200);
+      const readBody = (await readCall.json()) as { ok: boolean; text: string };
+      expect(readBody.ok).toBe(true);
+      expect(readBody.text).toContain("7h 40m");
+
+      // 3. Mutating MCP tool via PendingAction waits for explicit approval
+      const pending = store.createPendingAction({
+        kind: "mcp_call",
+        title: "MCP · rutina.log_meal",
+        summary: "Registrar almuerzo",
+        payload: {
+          serverId: created.id,
+          server: "rutina",
+          tool: "log_meal",
+          args: { meal: "milanesa con ensalada" },
+        },
+      });
+      expect(callsMade.filter((c) => c.name === "log_meal")).toHaveLength(0);
+
+      const approved = await orchestrator.approvePendingAction(pending.id);
+      expect(approved.status).toBe("executed");
+      expect(approved.resultText).toContain("milanesa con ensalada");
+      expect(callsMade.filter((c) => c.name === "log_meal")).toHaveLength(1);
+    } finally {
+      mockMcp.stop(true);
+      cleanup();
+    }
+  });
+});
+
+describe("Personal Inbox, Life Domains, Personal Memory, Briefing & Approvals", () => {
+  test("manages Inbox tasks, domain goals, personal memory, daily briefing, and approval-gated Gmail send", async () => {
+    const { app, store, memory, scheduler, events, cleanup } = makeTestEnv();
+
+    // 1. Personal memory files personal.md & routines.md are seeded
+    const memFiles = memory.listFiles().map((f) => f.name);
+    expect(memFiles).toContain("personal.md");
+    expect(memFiles).toContain("routines.md");
+
+    const putPersonal = await app.request("/api/memory/personal.md", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        content: "# Vida personal\n- Cumpleaños de mamá: 14 de julio.\n",
+      }),
+    });
+    expect(putPersonal.status).toBe(200);
+    expect(memory.buildPromptContext()).toContain("14 de julio");
+
+    // 2. System schedules include sys_briefing at 08:30
+    scheduler.ensureDefaultSchedules();
+    const briefingSch = store.getSchedule("sys_briefing");
+    expect(briefingSch).toBeTruthy();
+    expect(briefingSch?.action).toBe("daily_briefing");
+    expect(briefingSch?.cronExpr).toBe("30 8 * * *");
+
+    // 3. Domain-tagged goals (personal/salud vs dev)
+    const goalRes = await app.request("/api/goals", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: "Entrenar 4 veces por semana",
+        domain: "salud",
+        successCriteria: "4 sesiones registradas cada semana",
+      }),
+    });
+    expect(goalRes.status).toBe(201);
+    const saludGoal = (await goalRes.json()) as { id: string; domain: string };
+    expect(saludGoal.domain).toBe("salud");
+
+    // 4. Personal Inbox CRUD + chat <app_action> task_add
+    const taskRes = await app.request("/api/tasks", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: "Pagar expensas",
+        domain: "finanzas",
+        priority: "high",
+        dueAt: "+2h",
+      }),
+    });
+    expect(taskRes.status).toBe(201);
+    const createdTask = (await taskRes.json()) as {
+      id: string;
+      domain: string;
+      priority: string;
+      status: string;
+      dueAt: string | null;
+    };
+    expect(createdTask.domain).toBe("finanzas");
+    expect(createdTask.priority).toBe("high");
+    expect(createdTask.dueAt).toBeTruthy();
+
+    const chatTaskRes = await app.request("/api/orchestrator/messages?wait=1", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "anotame sacar turno dentista" }),
+    });
+    expect(chatTaskRes.status).toBe(201);
+    expect(
+      store.listTasks().some((t) => t.title.includes("sacar turno dentista")),
+    ).toBe(true);
+
+    const completeRes = await app.request(`/api/tasks/${createdTask.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "done" }),
+    });
+    expect(completeRes.status).toBe(200);
+    expect(store.getTask(createdTask.id)?.status).toBe("done");
+
+    // 5. Daily briefing syncs demo connectors & posts notification + briefing message
+    const notifications: Array<{ title: string; body: string }> = [];
+    const unsub = events.subscribe((ev) => {
+      if (ev.type === "notification") notifications.push(ev.data);
+    });
+    const briefRes = await app.request("/api/connectors/briefing", {
+      method: "POST",
+    });
+    expect(briefRes.status).toBe(200);
+    const snapAfterBrief = store.getPersonalContextSnapshot();
+    expect(snapAfterBrief.calendar.events.length).toBeGreaterThan(0);
+    expect(snapAfterBrief.gmail.messages.length).toBeGreaterThan(0);
+    expect(
+      notifications.some((n) => n.title.includes("Briefing matutino")),
+    ).toBe(true);
+
+    // 6. External write (gmail_send) via chat creates DecisionCard + PendingAction,
+    //    executes on approve and records feedback.md
+    const mailReq = await app.request("/api/orchestrator/messages?wait=1", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "quiero enviar mail de confirmación" }),
+    });
+    expect(mailReq.status).toBe(201);
+    const mailBody = (await mailReq.json()) as {
+      replyMessage: {
+        id: string;
+        decisionCard?: {
+          actionType: string;
+          chosen: boolean;
+          payload?: { actionId?: string };
+        };
+      };
+    };
+    expect(mailBody.replyMessage.decisionCard?.actionType).toBe(
+      "approve_action",
+    );
+    const actionId = mailBody.replyMessage.decisionCard?.payload?.actionId!;
+    expect(store.getPendingAction(actionId)?.status).toBe("pending");
+
+    // Approve via DecisionCard endpoint
+    const approveRes = await app.request(
+      `/api/orchestrator/decisions/${mailBody.replyMessage.id}`,
+      { method: "POST" },
+    );
+    expect(approveRes.status).toBe(200);
+    expect(store.getPendingAction(actionId)?.status).toBe("executed");
+    expect(memory.readFile("feedback.md").content).toContain("APROBADO");
+
+    // 7. Rejecting a pending action marks rejected without executing
+    const mailReq2 = await app.request("/api/orchestrator/messages?wait=1", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "manda un mail de prueba" }),
+    });
+    const mailBody2 = (await mailReq2.json()) as {
+      replyMessage: {
+        id: string;
+        decisionCard?: { payload?: { actionId?: string } };
+      };
+    };
+    const actionId2 = mailBody2.replyMessage.decisionCard?.payload?.actionId!;
+    const rejectRes = await app.request(
+      `/api/orchestrator/decisions/${mailBody2.replyMessage.id}/reject`,
+      { method: "POST" },
+    );
+    expect(rejectRes.status).toBe(200);
+    expect(store.getPendingAction(actionId2)?.status).toBe("rejected");
+    expect(memory.readFile("feedback.md").content).toContain("RECHAZADO");
+
+    unsub();
+    cleanup();
+  });
+
+  test("persists notifications for schedules and due Inbox tasks, deduplicates reminders, and replays backlog over SSE", async () => {
+    const { app, store, scheduler, cleanup } = makeTestEnv();
+
+    // 1. Create a one-shot schedule and run it -> emits & persists a "schedule" notification
+    const sch = store.createSchedule({
+      title: "Tomar vitaminas",
+      kind: "once",
+      action: "orchestrator_prompt",
+      prompt: "Recuérdame tomar vitaminas",
+      nextRunAt: new Date(Date.now() - 10_000).toISOString(),
+      enabled: true,
+      createdBy: "agent",
+    });
+
+    // 2. Create a due Inbox task -> tick reminds once without repeating
+    const dueTask = store.createTask({
+      title: "Pagar internet",
+      domain: "finanzas",
+      priority: "high",
+      dueAt: new Date(Date.now() - 5_000).toISOString(),
+      source: "agent",
+    });
+
+    const tick1 = await scheduler.tick(new Date());
+    expect(tick1.schedulesRun).toBe(1);
+    expect(tick1.tasksReminded).toBe(1);
+
+    // Second tick does NOT re-remind the same task or schedule
+    const tick2 = await scheduler.tick(new Date());
+    expect(tick2.schedulesRun).toBe(0);
+    expect(tick2.tasksReminded).toBe(0);
+
+    // 3. GET /api/notifications?since=0 returns both persisted notifications in order
+    const listRes = await app.request("/api/notifications?since=0");
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as {
+      latestId: number;
+      notifications: Array<{ id: number; title: string; body: string; kind: string }>;
+    };
+    expect(listBody.latestId).toBeGreaterThanOrEqual(2);
+    expect(listBody.notifications.some((n) => n.kind === "task_due" && n.body.includes("Pagar internet"))).toBe(true);
+    expect(listBody.notifications.some((n) => n.kind === "schedule" && n.title.includes(sch.title))).toBe(true);
+
+    // 4. GET /api/notifications/stream?since=0 replays backlog over SSE
+    const ctrl = new AbortController();
+    const sseRes = await app.request("/api/notifications/stream?since=0", {
+      signal: ctrl.signal,
+    });
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
+    const reader = sseRes.body!.getReader();
+    const firstChunk = new TextDecoder().decode((await reader.read()).value ?? new Uint8Array());
+    const secondChunk = new TextDecoder().decode((await reader.read()).value ?? new Uint8Array());
+    ctrl.abort();
+    reader.releaseLock();
+    const combined = firstChunk + secondChunk;
+    expect(combined).toContain("event: ready");
+    expect(combined).toContain("event: notification");
+
+    // 5. Rescheduling task dueAt resets reminder so it can fire again
+    store.updateTask(dueTask.id, {
+      dueAt: new Date(Date.now() - 1_000).toISOString(),
+    });
+    const tick3 = await scheduler.tick(new Date());
+    expect(tick3.tasksReminded).toBe(1);
+
     cleanup();
   });
 });

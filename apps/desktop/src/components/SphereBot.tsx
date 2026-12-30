@@ -359,21 +359,42 @@ export function SphereBot({ mood, finish }: SphereBotProps) {
 
       ctx.clearRect(0, 0, W, H);
 
+      const isDarkTheme =
+        typeof document !== "undefined" &&
+        document.documentElement.dataset.theme === "dark";
+      const orbitColor =
+        isDarkTheme && finishRef.current !== "aurora"
+          ? "rgba(244, 244, 245, 0.3)"
+          : fin.orbit;
+      const pearlColor =
+        isDarkTheme && finishRef.current !== "aurora"
+          ? "#e4e4e7"
+          : fin.pearl;
+      const sphereStroke =
+        isDarkTheme && finishRef.current !== "porcelana"
+          ? "rgba(255, 255, 255, 0.16)"
+          : fin.stroke;
+
       // 1. Dynamic contact shadow
       const heightAboveFloor = Math.max(0, 46 - drawY);
       const shadowScale = Math.max(0.58, 1 - heightAboveFloor * 0.018);
-      const shadowAlpha = Math.max(0.05, 0.14 - heightAboveFloor * 0.004);
+      const shadowAlpha = Math.max(
+        0.05,
+        (isDarkTheme ? 0.48 : 0.14) - heightAboveFloor * 0.004,
+      );
       ctx.beginPath();
       ctx.ellipse(drawX, 65, 19 * shadowScale * anim.scaleX, 4.2 * shadowScale, 0, 0, Math.PI * 2);
-      ctx.fillStyle = `rgba(24, 24, 27, ${shadowAlpha})`;
+      ctx.fillStyle = isDarkTheme
+        ? `rgba(0, 0, 0, ${shadowAlpha})`
+        : `rgba(24, 24, 27, ${shadowAlpha})`;
       ctx.fill();
 
       // 2. Back half of 3D thinking orbit
       const orbitAngle = t * 3.2;
       if (m === "thinking") {
-        drawOrbitHalf(drawX, drawY, R + 10, 9.2, -0.22, Math.PI, Math.PI * 2, fin.orbit);
+        drawOrbitHalf(drawX, drawY, R + 10, 9.2, -0.22, Math.PI, Math.PI * 2, orbitColor);
         if (Math.sin(orbitAngle) < 0) {
-          drawOrbitPearl(drawX, drawY, R + 10, 9.2, -0.22, orbitAngle, fin.pearl);
+          drawOrbitPearl(drawX, drawY, R + 10, 9.2, -0.22, orbitAngle, pearlColor);
         }
       }
 
@@ -389,7 +410,9 @@ export function SphereBot({ mood, finish }: SphereBotProps) {
         }
         ctx.beginPath();
         ctx.arc(p.x, p.y, p.r * p.life, 0, Math.PI * 2);
-        ctx.fillStyle = `rgba(24, 24, 27, ${p.life * 0.65})`;
+        ctx.fillStyle = isDarkTheme
+          ? `rgba(244, 244, 245, ${p.life * 0.72})`
+          : `rgba(24, 24, 27, ${p.life * 0.65})`;
         ctx.fill();
       }
 
@@ -441,7 +464,7 @@ export function SphereBot({ mood, finish }: SphereBotProps) {
 
       ctx.beginPath();
       ctx.arc(0, 0, R, 0, Math.PI * 2);
-      ctx.strokeStyle = fin.stroke;
+      ctx.strokeStyle = sphereStroke;
       ctx.lineWidth = 1;
       ctx.stroke();
 
@@ -514,9 +537,9 @@ export function SphereBot({ mood, finish }: SphereBotProps) {
 
       // 6. Front half of 3D orbit
       if (m === "thinking") {
-        drawOrbitHalf(drawX, drawY, R + 10, 9.2, -0.22, 0, Math.PI, fin.orbit);
+        drawOrbitHalf(drawX, drawY, R + 10, 9.2, -0.22, 0, Math.PI, orbitColor);
         if (Math.sin(orbitAngle) >= 0) {
-          drawOrbitPearl(drawX, drawY, R + 10, 9.2, -0.22, orbitAngle, fin.pearl);
+          drawOrbitPearl(drawX, drawY, R + 10, 9.2, -0.22, orbitAngle, pearlColor);
         }
       }
 

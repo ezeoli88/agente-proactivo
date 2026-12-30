@@ -113,15 +113,19 @@ export class DreamingEngine {
       } else {
         const currentFiles = this.memory.listFiles();
         const goals = this.store.listGoals().filter((g) => g.status === "active");
+        const openTasks = this.store
+          .listTasks()
+          .filter((t) => t.status === "open")
+          .slice(0, 15);
         const prompt = [
-          "Eres el proceso nocturno de consolidación de memoria (Dreaming) de un agente persistente local.",
-          "Revisa los archivos de memoria actuales, los objetivos activos y las señales recientes (resultados de hilos, aprobaciones, rechazos y notas).",
+          "Eres el proceso nocturno de consolidación de memoria (Dreaming) de un agente persistente personal y técnico.",
+          "Revisa los archivos de memoria actuales, los objetivos activos (personales y de desarrollo), los pendientes abiertos y las señales recientes.",
           "Reglas:",
-          "- Actualiza SOLO lo que aporte conocimiento duradero y útil (convenciones del usuario, arquitectura o patrones de repos, preferencias demostradas por aprobaciones/rechazos).",
+          "- Actualiza SOLO lo que aporte conocimiento duradero y útil (personas clave, rutinas, preferencias de agenda/mail, convenciones del usuario, arquitectura o patrones de repos).",
           "- Preserva la información válida previa y elimina duplicados o detalles efímeros.",
           "- Emite cero o más bloques con el contenido COMPLETO actualizado de cada archivo que deba cambiar:",
-          '<memory_update file="projects.md">...contenido markdown completo...</memory_update>',
-          "Archivos permitidos: AGENTS.md, projects.md, preferences.md.",
+          '<memory_update file="personal.md">...contenido markdown completo...</memory_update>',
+          "Archivos permitidos: AGENTS.md, personal.md, routines.md, projects.md, preferences.md.",
           "",
           "## Memoria actual",
           ...currentFiles
@@ -132,7 +136,20 @@ export class DreamingEngine {
           goals.length === 0
             ? "Ninguno."
             : goals
-                .map((g) => `- ${g.title} (${g.repo ?? "general"}): ${g.progressNote || g.description}`)
+                .map(
+                  (g) =>
+                    `- [${g.domain}] ${g.title} (${g.repo ?? "general"}): ${g.progressNote || g.description}`,
+                )
+                .join("\n"),
+          "",
+          "## Inbox de pendientes abiertos",
+          openTasks.length === 0
+            ? "Ninguno."
+            : openTasks
+                .map(
+                  (t) =>
+                    `- [${t.domain}${t.priority === "high" ? " · alta" : ""}] ${t.title}${t.dueAt ? ` (vence ${t.dueAt.slice(0, 16)})` : ""}`,
+                )
                 .join("\n"),
           "",
           "## Señales recientes por consolidar",

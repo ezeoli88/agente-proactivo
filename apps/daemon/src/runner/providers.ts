@@ -483,6 +483,17 @@ export async function runProviderTurn(
             'Listo, agregué todos tus repositorios activos de GitHub a vigilancia.\n\n<app_action>{"action":"watch_all_repos","includeArchived":false,"includePrivate":true}</app_action>';
         } else if (/\bguarda.*memoria|recuerda\s+que\b/i.test(userText)) {
           text = `Guardado en mi memoria persistente para futuras conversaciones.\n\n<app_action>${JSON.stringify({ action: "memory_write", file: "projects.md", mode: "append", content: userText })}</app_action>`;
+        } else if (/\b(anotame|anota|agrega.*inbox|pendiente:)\b/i.test(userText)) {
+          const cleanTitle = userText
+            .replace(/^(anotame|anota|agrega al inbox|pendiente:)\s*/i, "")
+            .trim() || userText;
+          text = `Listo, lo anoté en tu Inbox.\n\n<app_action>${JSON.stringify({ action: "task_add", title: cleanTitle, domain: "personal", priority: "normal" })}</app_action>`;
+        } else if (/\benviar\s+mail|manda\s+un\s+mail\b/i.test(userText)) {
+          text =
+            'Preparé el correo para enviar; confirmalo abajo antes de enviarlo.\n\n<app_action>{"action":"gmail_send","to":"destinatario@ejemplo.com","subject":"Seguimiento","body":"Hola, te confirmo lo acordado."}</app_action>';
+        } else if (/\bbriefing\b/i.test(userText)) {
+          text =
+            "### Briefing matutino (demo)\n- **Agenda:** revisá tus eventos sincronizados de hoy.\n- **Correos:** sin urgencias bloqueantes.\n- **Foco:** avanzá primero con tus pendientes de prioridad alta.";
         } else if (/\b(descargar|instalar|bajar).*(app|android|apk|celular|móvil|movil)\b/i.test(userText)) {
           text =
             'Activé el acceso remoto y te dejo el QR aquí abajo: escanealo con tu Android, instalá el APK y abrí la app (ya entra conectada directo).\n\n<app_action>{"action":"mobile_setup","enableTailscale":true,"buildIfMissing":true}</app_action>';

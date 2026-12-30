@@ -7,6 +7,7 @@ import {
   type RemoteAccessInfo,
   type RuntimeState,
   type SphereFinish,
+  type ThemeMode,
 } from "@agente-proactivo/shared";
 import {
   isAndroidApp,
@@ -33,6 +34,12 @@ const FINISH_OPTIONS: Array<{ id: SphereFinish; label: string }> = [
   { id: "porcelana", label: "Porcelana" },
   { id: "grafito", label: "Grafito" },
   { id: "aurora", label: "Aurora" },
+];
+
+const THEME_OPTIONS: Array<{ id: ThemeMode; label: string }> = [
+  { id: "dark", label: "Oscuro" },
+  { id: "light", label: "Claro" },
+  { id: "system", label: "Sistema" },
 ];
 
 export function SettingsModal({
@@ -128,12 +135,49 @@ export function SettingsModal({
                 width: "100%",
                 padding: "8px 12px",
                 borderRadius: 8,
+                background: "var(--bg-elevated)",
                 border: "1px solid var(--hairline-strong)",
                 fontSize: 14,
                 color: "var(--ink-1)",
                 outline: "none",
               }}
             />
+          </div>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <span style={{ fontSize: 12, color: "var(--ink-2)" }}>
+              Tema de la interfaz
+            </span>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(3, 1fr)",
+                gap: 8,
+              }}
+            >
+              {THEME_OPTIONS.map((t) => {
+                const active = (config.theme ?? "dark") === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => onUpdateConfig({ theme: t.id })}
+                    style={{
+                      padding: "8px 4px",
+                      borderRadius: 8,
+                      fontSize: 12,
+                      cursor: "pointer",
+                      background: active ? "var(--bg-soft)" : "var(--bg-elevated)",
+                      border: `1px solid ${active ? "var(--border-focus)" : "var(--hairline)"}`,
+                      color: active ? "var(--ink-1)" : "var(--ink-3)",
+                      fontWeight: active ? 500 : 400,
+                    }}
+                  >
+                    {t.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -159,8 +203,8 @@ export function SettingsModal({
                       borderRadius: 8,
                       fontSize: 12,
                       cursor: "pointer",
-                      background: active ? "var(--bg-soft)" : "#ffffff",
-                      border: `1px solid ${active ? "rgba(24,24,27,0.38)" : "var(--hairline)"}`,
+                      background: active ? "var(--bg-soft)" : "var(--bg-elevated)",
+                      border: `1px solid ${active ? "var(--border-focus)" : "var(--hairline)"}`,
                       color: active ? "var(--ink-1)" : "var(--ink-3)",
                       fontWeight: active ? 500 : 400,
                     }}
@@ -311,6 +355,7 @@ export function SettingsModal({
                 style={{
                   padding: "7px 10px",
                   borderRadius: 8,
+                  background: "var(--bg-elevated)",
                   border: "1px solid var(--hairline)",
                   fontSize: 12.5,
                   outline: "none",
@@ -348,6 +393,7 @@ export function SettingsModal({
                 style={{
                   padding: "7px 10px",
                   borderRadius: 8,
+                  background: "var(--bg-elevated)",
                   border: "1px solid var(--hairline)",
                   fontSize: 12.5,
                   outline: "none",
@@ -597,6 +643,7 @@ export function SettingsModal({
                 fontSize: 12,
                 padding: "7px 10px",
                 borderRadius: 8,
+                background: "var(--bg-elevated)",
                 border: "1px solid var(--hairline)",
                 outline: "none",
               }}
@@ -626,6 +673,7 @@ export function SettingsModal({
                 fontSize: 12,
                 padding: "7px 10px",
                 borderRadius: 8,
+                background: "var(--bg-elevated)",
                 border: "1px solid var(--hairline)",
                 outline: "none",
               }}

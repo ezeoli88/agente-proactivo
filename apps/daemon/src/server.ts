@@ -1,21 +1,34 @@
 import { existsSync } from "node:fs";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
-import type {
-  BotConfig,
-  DaemonSnapshot,
-  EffortLevel,
-  GoalStatus,
-  ProviderId,
-  ScheduleAction,
-  ScheduleKind,
-  SurfaceId,
+import {
+  isConnectorId,
+  isConnectorTransport,
+  isLifeDomain,
+  isMcpTransport,
+  isTaskPriority,
+  isTaskStatus,
+  type BotConfig,
+  type ConnectorConfig,
+  type ConnectorTransport,
+  type DaemonSnapshot,
+  type EffortLevel,
+  type GoalStatus,
+  type LifeDomain,
+  type McpTransport,
+  type ProviderId,
+  type ScheduleAction,
+  type ScheduleKind,
+  type SurfaceId,
+  type TaskPriority,
+  type TaskStatus,
 } from "@agente-proactivo/shared";
 import {
   buildRemoteAccessInfo,
   detectAvailableClis,
   type DaemonRuntimeConfig,
 } from "./config";
+import type { ConnectorManager } from "./connectors/manager";
 import type { Store } from "./db";
 import type { EventHub } from "./events";
 import type { GitHubIdentityService } from "./github/identity";
@@ -36,6 +49,7 @@ export interface ServerDeps {
   orchestrator: Orchestrator;
   poller: GitHubPoller;
   github?: GitHubIdentityService;
+  connectors?: ConnectorManager;
   models: ModelRegistry;
   memory: MemoryStore;
   dreaming: DreamingEngine;
@@ -187,6 +201,17 @@ function renderMobileInstallHtml(params: {
       word-break: break-all;
     }
     .hint { font-size: 12px; color: #71717a; line-height: 1.45; }
+    @media (prefers-color-scheme: dark) {
+      body { background: #111113; color: #f4f4f5; }
+      .card { background: #18181c; border-color: rgba(255,255,255,0.1); box-shadow: 0 12px 32px rgba(0,0,0,0.45); }
+      p, .mono { color: #b4b4be; }
+      .hint { color: #8c8c98; }
+      .step { background: #202026; border-color: rgba(255,255,255,0.08); }
+      .step-title { color: #f4f4f5; }
+      .btn-primary { background: #f4f4f5; color: #111113; }
+      .btn-outline { background: #18181c; color: #f4f4f5; border-color: rgba(255,255,255,0.18); }
+      .btn-disabled { background: #27272e; color: #71717a; }
+    }
   </style>
 </head>
 <body>
@@ -254,8 +279,13 @@ export function createSnapshot(deps: ServerDeps): DaemonSnapshot {
     runtime: deps.orchestrator.getRuntimeState(),
     watched: deps.store.listWatched(),
     goals: deps.store.listGoals(),
+    tasks: deps.store.listTasks(),
     schedules: deps.store.listSchedules(),
     memory: deps.memory.listFiles(),
+    connectors: deps.store.listConnectors(),
+    mcpServers: deps.store.listMcpServers(),
+    personalContext: deps.store.getPersonalContextSnapshot(),
+    pendingActions: deps.store.listPendingActions(),
     traces: deps.store.listTraces(50),
     messages: deps.store.listOrchestratorMessages(),
     threads: deps.store.listThreads(),
@@ -463,6 +493,7 @@ export function createHttpApp(deps: ServerDeps): Hono {
       title?: string;
       description?: string;
       successCriteria?: string;
+      domain?: LifeDomain;
       repo?: string | null;
       cadenceMinutes?: number;
     };
@@ -473,6 +504,8 @@ export function createHttpApp(deps: ServerDeps): Hono {
       title,
       description: body.description,
       successCriteria: body.successCriteria,
+      domain:
+        body.domain && isLifeDomain(body.domain) ? body.domain : undefined,
       repo: body.repo,
       cadenceMinutes: body.cadenceMinutes,
     });
@@ -485,6 +518,7 @@ export function createHttpApp(deps: ServerDeps): Hono {
       title: string;
       description: string;
       successCriteria: string;
+      domain: LifeDomain;
       repo: string | null;
       status: GoalStatus;
       progressNote: string;
@@ -518,6 +552,417 @@ export function createHttpApp(deps: ServerDeps): Hono {
     deps.events.emit({ type: "goals.updated", data: deps.store.listGoals() });
     await deps.orchestrator.handleGoalReview(goal, "manual");
     return c.json({ ok: true, goal: deps.store.getGoal(goal.id) });
+  });
+
+  // ==================== PERSONAL INBOX TASKS ====================
+
+  app.get("/api/tasks", (c) => c.json(deps.store.listTasks()));
+
+  app.post("/api/tasks", async (c) => {
+    const body = (await c.req.json()) as {
+      title?: string;
+      notes?: string;
+      domain?: LifeDomain;
+      priority?: TaskPriority;
+      dueAt?: string | null;
+    };
+    const title = body.title?.trim();
+    if (!title) return c.json({ error: "title requerido" }, 400);
+    const dueAt =
+      body.dueAt && body.dueAt.trim()
+        ? resolveRelativeOrIsoTime(body.dueAt) ?? body.dueAt.trim()
+        : null;
+    const created = deps.store.createTask({
+      title,
+      notes: body.notes,
+      domain: body.domain && isLifeDomain(body.domain) ? body.domain : "personal",
+      priority:
+        body.priority && isTaskPriority(body.priority)
+          ? body.priority
+          : "normal",
+      dueAt,
+      source: "user",
+    });
+    deps.events.emit({ type: "tasks.updated", data: deps.store.listTasks() });
+    return c.json(created, 201);
+  });
+
+  app.patch("/api/tasks/:id", async (c) => {
+    const body = (await c.req.json()) as Partial<{
+      title: string;
+      notes: string;
+      domain: LifeDomain;
+      priority: TaskPriority;
+      status: TaskStatus;
+      dueAt: string | null;
+    }>;
+    const dueAt =
+      body.dueAt === undefined
+        ? undefined
+        : body.dueAt === null || body.dueAt.trim() === ""
+          ? null
+          : resolveRelativeOrIsoTime(body.dueAt) ?? body.dueAt.trim();
+    const updated = deps.store.updateTask(c.req.param("id"), {
+      title: body.title,
+      notes: body.notes,
+      domain: body.domain && isLifeDomain(body.domain) ? body.domain : undefined,
+      priority:
+        body.priority && isTaskPriority(body.priority)
+          ? body.priority
+          : undefined,
+      status: body.status && isTaskStatus(body.status) ? body.status : undefined,
+      dueAt,
+    });
+    if (!updated) return c.json({ error: "Pendiente no encontrado" }, 404);
+    deps.events.emit({ type: "tasks.updated", data: deps.store.listTasks() });
+    return c.json(updated);
+  });
+
+  app.delete("/api/tasks/:id", (c) => {
+    const ok = deps.store.deleteTask(c.req.param("id"));
+    if (!ok) return c.json({ error: "Pendiente no encontrado" }, 404);
+    deps.events.emit({ type: "tasks.updated", data: deps.store.listTasks() });
+    return c.json({ ok: true });
+  });
+
+  // ==================== CONNECTORS & PERSONAL CONTEXT ====================
+
+  app.get("/api/connectors", (c) =>
+    c.json({
+      connectors: deps.store.listConnectors(),
+      personalContext: deps.store.getPersonalContextSnapshot(),
+    }),
+  );
+
+  app.patch("/api/connectors/:id", async (c) => {
+    const rawId = c.req.param("id");
+    if (!isConnectorId(rawId)) {
+      return c.json({ error: "Conector inválido" }, 400);
+    }
+    const body = (await c.req.json()) as Partial<{
+      enabled: boolean;
+      transport: ConnectorTransport;
+      syncIntervalMs: number;
+      config: Partial<ConnectorConfig>;
+    }>;
+    const updated = deps.store.updateConnector(rawId, {
+      enabled: body.enabled,
+      transport:
+        body.transport && isConnectorTransport(body.transport)
+          ? body.transport
+          : undefined,
+      syncIntervalMs: body.syncIntervalMs,
+      config: body.config,
+    });
+    if (!updated) return c.json({ error: "Conector no encontrado" }, 404);
+    deps.events.emit({
+      type: "connectors.updated",
+      data: deps.store.listConnectors(),
+    });
+    return c.json(updated);
+  });
+
+  app.post("/api/connectors/:id/sync", async (c) => {
+    const rawId = c.req.param("id");
+    if (!isConnectorId(rawId)) {
+      return c.json({ error: "Conector inválido" }, 400);
+    }
+    if (!deps.connectors) {
+      return c.json({ error: "Gestor de conectores no disponible" }, 503);
+    }
+    const updated = await deps.connectors.syncConnector(rawId, {
+      trigger: "manual",
+    });
+    return c.json({
+      connector: updated,
+      personalContext: deps.store.getPersonalContextSnapshot(),
+    });
+  });
+
+  app.post("/api/connectors/sync-all", async (c) => {
+    if (!deps.connectors) {
+      return c.json({ error: "Gestor de conectores no disponible" }, 503);
+    }
+    const connectors = await deps.connectors.syncAllEnabled({
+      trigger: "manual",
+    });
+    return c.json({
+      connectors,
+      personalContext: deps.store.getPersonalContextSnapshot(),
+    });
+  });
+
+  app.post("/api/connectors/briefing", async (c) => {
+    await deps.orchestrator.handleDailyBriefing("manual");
+    return c.json({ ok: true });
+  });
+
+  // ==================== MCP BRIDGE SERVERS ====================
+
+  app.get("/api/mcp", (c) => c.json(deps.store.listMcpServers()));
+
+  app.post("/api/mcp", async (c) => {
+    const body = (await c.req.json()) as {
+      name?: string;
+      transport?: McpTransport;
+      url?: string | null;
+      command?: string | null;
+      args?: string[];
+      headers?: Record<string, string>;
+      enabled?: boolean;
+      autoApproveReadOnly?: boolean;
+    };
+    const name = body.name?.trim();
+    const transport: McpTransport =
+      body.transport && isMcpTransport(body.transport)
+        ? body.transport
+        : body.url
+          ? "http"
+          : "stdio";
+    if (!name) return c.json({ error: "name requerido" }, 400);
+    if (transport === "http" && !body.url?.trim()) {
+      return c.json({ error: "url requerida para servidor MCP HTTP" }, 400);
+    }
+    if (transport === "stdio" && !body.command?.trim()) {
+      return c.json({ error: "command requerido para servidor MCP stdio" }, 400);
+    }
+
+    const created = deps.store.createMcpServer({
+      name,
+      transport,
+      url: body.url?.trim() || null,
+      command: body.command?.trim() || null,
+      args: Array.isArray(body.args) ? body.args.map(String) : [],
+      headers: body.headers ?? {},
+      enabled: body.enabled !== false,
+      autoApproveReadOnly: body.autoApproveReadOnly !== false,
+    });
+    deps.events.emit({ type: "mcp.updated", data: deps.store.listMcpServers() });
+    if (deps.connectors && created.enabled) {
+      void deps.connectors.refreshMcpServer(created.id);
+    }
+    return c.json(created, 201);
+  });
+
+  app.patch("/api/mcp/:id", async (c) => {
+    const body = (await c.req.json()) as Partial<{
+      name: string;
+      url: string | null;
+      command: string | null;
+      args: string[];
+      headers: Record<string, string>;
+      enabled: boolean;
+      autoApproveReadOnly: boolean;
+    }>;
+    const updated = deps.store.updateMcpServer(c.req.param("id"), body);
+    if (!updated) return c.json({ error: "Servidor MCP no encontrado" }, 404);
+    deps.events.emit({ type: "mcp.updated", data: deps.store.listMcpServers() });
+    return c.json(updated);
+  });
+
+  app.delete("/api/mcp/:id", (c) => {
+    const ok = deps.store.deleteMcpServer(c.req.param("id"));
+    if (!ok) return c.json({ error: "Servidor MCP no encontrado" }, 404);
+    deps.events.emit({ type: "mcp.updated", data: deps.store.listMcpServers() });
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/mcp/discover", async (c) => {
+    if (!deps.connectors) {
+      return c.json({ error: "MCP Bridge no disponible" }, 503);
+    }
+    const discovered = await deps.connectors.discoverLocalMcp();
+    return c.json({ discovered });
+  });
+
+  app.post("/api/mcp/import", async (c) => {
+    const body = (await c.req.json()) as {
+      name?: string;
+      transport?: McpTransport;
+      url?: string | null;
+      command?: string | null;
+      args?: string[];
+    };
+    const name = body.name?.trim();
+    if (!name) return c.json({ error: "name requerido" }, 400);
+    const existing = deps.store.findMcpServerByName(name);
+    if (existing) {
+      return c.json(existing, 200);
+    }
+    const transport: McpTransport =
+      body.transport && isMcpTransport(body.transport)
+        ? body.transport
+        : body.url
+          ? "http"
+          : "stdio";
+    const created = deps.store.createMcpServer({
+      name,
+      transport,
+      url: body.url ?? null,
+      command: body.command ?? null,
+      args: Array.isArray(body.args) ? body.args.map(String) : [],
+      enabled: true,
+      autoApproveReadOnly: true,
+    });
+    deps.events.emit({ type: "mcp.updated", data: deps.store.listMcpServers() });
+    const refreshed = deps.connectors
+      ? (await deps.connectors.refreshMcpServer(created.id)) ?? created
+      : created;
+    return c.json(refreshed, 201);
+  });
+
+  app.post("/api/mcp/:id/refresh", async (c) => {
+    if (!deps.connectors) {
+      return c.json({ error: "MCP Bridge no disponible" }, 503);
+    }
+    const updated = await deps.connectors.refreshMcpServer(c.req.param("id"));
+    if (!updated) return c.json({ error: "Servidor MCP no encontrado" }, 404);
+    return c.json(updated);
+  });
+
+  app.post("/api/mcp/:id/call", async (c) => {
+    if (!deps.connectors) {
+      return c.json({ error: "MCP Bridge no disponible" }, 503);
+    }
+    const body = (await c.req.json()) as {
+      tool?: string;
+      args?: Record<string, unknown>;
+    };
+    const tool = body.tool?.trim();
+    if (!tool) return c.json({ error: "tool requerida" }, 400);
+    const res = await deps.connectors.callMcpTool(
+      c.req.param("id"),
+      tool,
+      body.args ?? {},
+    );
+    return c.json(res, res.ok ? 200 : 400);
+  });
+
+  // ==================== PERSISTED NOTIFICATIONS & SSE STREAM ====================
+
+  app.get("/api/notifications", (c) => {
+    const since = Number(c.req.query("since") || 0);
+    const limit = Number(c.req.query("limit") || 40);
+    return c.json(deps.store.listNotificationsSince(since, limit));
+  });
+
+  app.get("/api/notifications/stream", (c) => {
+    const sinceParam = c.req.query("since");
+    const lastEventIdHeader = c.req.header("last-event-id");
+    const since = Number(sinceParam ?? lastEventIdHeader ?? 0) || 0;
+    const encoder = new TextEncoder();
+
+    let unsub: (() => void) | null = null;
+    let keepalive: ReturnType<typeof setInterval> | null = null;
+
+    const cleanup = () => {
+      if (keepalive) {
+        clearInterval(keepalive);
+        keepalive = null;
+      }
+      if (unsub) {
+        unsub();
+        unsub = null;
+      }
+    };
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const sendFrame = (text: string) => {
+          try {
+            controller.enqueue(encoder.encode(text));
+          } catch {
+            cleanup();
+          }
+        };
+
+        const sendNotification = (n: {
+          id?: number;
+          title: string;
+          body: string;
+          kind?: string;
+          threadId?: string;
+          createdAt?: string;
+        }) => {
+          const idPart = n.id !== undefined ? `id: ${n.id}\n` : "";
+          sendFrame(`${idPart}event: notification\ndata: ${JSON.stringify(n)}\n\n`);
+        };
+
+        // Initial handshake + catch-up of missed notifications since `since`
+        const backlog = deps.store.listNotificationsSince(since, 50);
+        sendFrame(
+          `event: ready\ndata: ${JSON.stringify({ latestId: backlog.latestId })}\n\n`,
+        );
+        for (const item of backlog.notifications) {
+          sendNotification(item);
+        }
+
+        unsub = deps.events.subscribe((ev) => {
+          if (ev.type === "notification") {
+            sendNotification(ev.data);
+          }
+        });
+
+        keepalive = setInterval(() => {
+          sendFrame(": keepalive\n\n");
+        }, 25_000);
+
+        c.req.raw.signal?.addEventListener(
+          "abort",
+          () => {
+            cleanup();
+            try {
+              controller.close();
+            } catch {
+              // already closed
+            }
+          },
+          { once: true },
+        );
+      },
+      cancel() {
+        cleanup();
+      },
+    });
+
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+      },
+    });
+  });
+
+  // ==================== PENDING APPROVALS ====================
+
+  app.get("/api/approvals", (c) => c.json(deps.store.listPendingActions()));
+
+  app.post("/api/approvals/:id/approve", async (c) => {
+    try {
+      const updated = await deps.orchestrator.approvePendingAction(
+        c.req.param("id"),
+      );
+      return c.json(updated);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/approvals/:id/reject", (c) => {
+    try {
+      const updated = deps.orchestrator.rejectPendingAction(c.req.param("id"));
+      return c.json(updated);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : String(err) },
+        404,
+      );
+    }
   });
 
   // ==================== SCHEDULES ====================
@@ -739,6 +1184,14 @@ export function createHttpApp(deps: ServerDeps): Hono {
 
   app.post("/api/orchestrator/decisions/:messageId", async (c) => {
     const updated = await deps.orchestrator.handleDecision(
+      c.req.param("messageId"),
+    );
+    if (!updated) return c.json({ error: "Decisión no encontrada" }, 404);
+    return c.json(updated);
+  });
+
+  app.post("/api/orchestrator/decisions/:messageId/reject", async (c) => {
+    const updated = await deps.orchestrator.rejectDecision(
       c.req.param("messageId"),
     );
     if (!updated) return c.json({ error: "Decisión no encontrada" }, 404);

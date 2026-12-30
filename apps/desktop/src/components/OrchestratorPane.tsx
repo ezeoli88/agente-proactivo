@@ -21,6 +21,7 @@ import { StreamingText } from "./StreamingText";
 interface OrchestratorPaneProps {
   config: BotConfig;
   mood: BotMood;
+  resolvedDark: boolean;
   connected: boolean;
   models: ModelCatalogMap;
   runtime: RuntimeState;
@@ -28,6 +29,7 @@ interface OrchestratorPaneProps {
   messages: OrchestratorMessage[];
   threads: AgentThread[];
   onRename: (name: string) => void;
+  onToggleTheme: () => void;
   onKillSwitch: () => void;
   onResumeRuntime: () => void;
   onCancelQueuedMessage: (queueId: string) => void;
@@ -42,11 +44,13 @@ interface OrchestratorPaneProps {
   onSendMessage: (text: string) => void;
   onOpenThread: (threadId: string) => void;
   onTriggerDecision: (messageId: string) => void;
+  onRejectDecision: (messageId: string) => void;
 }
 
 export function OrchestratorPane({
   config,
   mood,
+  resolvedDark,
   connected,
   models,
   runtime,
@@ -54,6 +58,7 @@ export function OrchestratorPane({
   messages,
   threads,
   onRename,
+  onToggleTheme,
   onKillSwitch,
   onResumeRuntime,
   onCancelQueuedMessage,
@@ -64,6 +69,7 @@ export function OrchestratorPane({
   onSendMessage,
   onOpenThread,
   onTriggerDecision,
+  onRejectDecision,
 }: OrchestratorPaneProps) {
   const [input, setInput] = useState("");
   const [editingName, setEditingName] = useState(false);
@@ -238,7 +244,50 @@ export function OrchestratorPane({
           <button
             type="button"
             className="float-circle-btn"
-            title="Ajustes (acabado de esfera, nombre y Tailscale)"
+            title={resolvedDark ? "Cambiar a modo claro" : "Cambiar a modo oscuro"}
+            onClick={onToggleTheme}
+          >
+            {resolvedDark ? (
+              <svg
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <circle cx="12" cy="12" r="4" />
+                <line x1="12" y1="2" x2="12" y2="4" />
+                <line x1="12" y1="20" x2="12" y2="22" />
+                <line x1="4.93" y1="4.93" x2="6.34" y2="6.34" />
+                <line x1="17.66" y1="17.66" x2="19.07" y2="19.07" />
+                <line x1="2" y1="12" x2="4" y2="12" />
+                <line x1="20" y1="12" x2="22" y2="12" />
+                <line x1="4.93" y1="19.07" x2="6.34" y2="17.66" />
+                <line x1="17.66" y1="6.34" x2="19.07" y2="4.93" />
+              </svg>
+            ) : (
+              <svg
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+              </svg>
+            )}
+          </button>
+
+          <button
+            type="button"
+            className="float-circle-btn"
+            title="Ajustes (tema, acabado de esfera, nombre y Tailscale)"
             onClick={onOpenSettings}
           >
             <svg
@@ -487,41 +536,70 @@ export function OrchestratorPane({
                       <RichText text={m.decisionCard.question} />
                     </div>
 
-                    <button
-                      type="button"
-                      className="decision-opt"
-                      disabled={m.decisionCard.chosen}
-                      onClick={() => onTriggerDecision(m.id)}
-                    >
-                      <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    {m.decisionCard.detailLines &&
+                      m.decisionCard.detailLines.length > 0 && (
+                        <div className="decision-details mono">
+                          {m.decisionCard.detailLines.map((line, i) => (
+                            <div key={`${m.id}-d-${i}`}>{line}</div>
+                          ))}
+                        </div>
+                      )}
+
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="decision-opt"
+                        style={{ flex: 1, minWidth: 160 }}
+                        disabled={m.decisionCard.chosen}
+                        onClick={() => onTriggerDecision(m.id)}
+                      >
+                        <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <span
+                            className="mono"
+                            style={{
+                              width: 20,
+                              height: 20,
+                              borderRadius: 6,
+                              background: "var(--bg-soft)",
+                              color: "var(--ink-2)",
+                              fontSize: 12,
+                              display: "inline-flex",
+                              alignItems: "center",
+                              justifyContent: "center",
+                            }}
+                          >
+                            A
+                          </span>
+                          <span>{m.decisionCard.optionLabel}</span>
+                        </span>
                         <span
-                          className="mono"
                           style={{
-                            width: 20,
-                            height: 20,
-                            borderRadius: 6,
-                            background: "var(--bg-soft)",
-                            color: "var(--ink-2)",
-                            fontSize: 12,
-                            display: "inline-flex",
-                            alignItems: "center",
-                            justifyContent: "center",
+                            color: m.decisionCard.chosen
+                              ? m.decisionCard.rejected
+                                ? "var(--ink-3)"
+                                : "var(--sig-ok)"
+                              : "var(--ink-3)",
                           }}
                         >
-                          A
+                          {m.decisionCard.chosen
+                            ? m.decisionCard.rejected
+                              ? "✕"
+                              : "✓"
+                            : "›"}
                         </span>
-                        <span>{m.decisionCard.optionLabel}</span>
-                      </span>
-                      <span
-                        style={{
-                          color: m.decisionCard.chosen
-                            ? "var(--sig-ok)"
-                            : "var(--ink-3)",
-                        }}
-                      >
-                        {m.decisionCard.chosen ? "✓" : "›"}
-                      </span>
-                    </button>
+                      </button>
+
+                      {m.decisionCard.rejectLabel && !m.decisionCard.chosen && (
+                        <button
+                          type="button"
+                          className="btn-outline"
+                          style={{ padding: "8px 12px" }}
+                          onClick={() => onRejectDecision(m.id)}
+                        >
+                          {m.decisionCard.rejectLabel}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>

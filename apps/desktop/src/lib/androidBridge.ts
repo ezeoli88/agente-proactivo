@@ -3,6 +3,8 @@ interface AgenteAndroidBridge {
   savePairingConfig?: (url: string, token: string) => void;
   openPairingScreen?: () => void;
   notify?: (title: string, body: string) => void;
+  notifyWithId?: (title: string, body: string, id: number) => void;
+  setTheme?: (isDark: boolean) => void;
   getPlatform?: () => string;
 }
 
@@ -52,10 +54,27 @@ export function openAndroidPairingScreen(): void {
   }
 }
 
-export function notifyAndroid(title: string, body: string): boolean {
+export function setAndroidTheme(isDark: boolean): void {
+  if (!isAndroidApp()) return;
+  try {
+    window.AgenteAndroid?.setTheme?.(isDark);
+  } catch {
+    // ignore
+  }
+}
+
+export function notifyAndroid(
+  title: string,
+  body: string,
+  id?: number,
+): boolean {
   if (!isAndroidApp()) return false;
   try {
-    window.AgenteAndroid?.notify?.(title, body);
+    if (typeof id === "number" && id > 0 && window.AgenteAndroid?.notifyWithId) {
+      window.AgenteAndroid.notifyWithId(title, body, id);
+    } else {
+      window.AgenteAndroid?.notify?.(title, body);
+    }
     return true;
   } catch {
     return false;

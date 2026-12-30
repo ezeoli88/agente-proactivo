@@ -3,19 +3,33 @@ import {
   effortLabel,
   findModelOption,
   isProviderId,
+  LIFE_DOMAINS,
+  lifeDomainLabel,
   type AgentGoal,
   type AgentSchedule,
   type AgentThread,
+  type ConnectorConfig,
+  type ConnectorId,
+  type ConnectorState,
+  type ConnectorTransport,
+  type DiscoveredMcpServer,
   type EffortLevel,
   type GoalStatus,
+  type LifeDomain,
+  type McpServerState,
+  type McpTransport,
   type MemoryFile,
   type MemoryFileName,
   type ModelCatalogMap,
+  type PersonalContextSnapshot,
+  type PersonalTask,
   type ProviderId,
   type RemoteAccessInfo,
   type RunTrace,
   type RuntimeState,
   type ScheduleKind,
+  type TaskPriority,
+  type TaskStatus,
   type WatchedTarget,
 } from "@agente-proactivo/shared";
 import { PickerStrip } from "./PickerStrip";
@@ -30,8 +44,12 @@ interface ThreadsRailProps {
   threadStreams: Record<string, string>;
   watched: WatchedTarget[];
   goals: AgentGoal[];
+  tasks: PersonalTask[];
   schedules: AgentSchedule[];
   memory: MemoryFile[];
+  connectors: ConnectorState[];
+  mcpServers: McpServerState[];
+  personalContext: PersonalContextSnapshot;
   traces: RunTrace[];
   runtime: RuntimeState;
   availableClis: Record<string, boolean>;
@@ -64,15 +82,54 @@ interface ThreadsRailProps {
   onRemoveWatched: (id: string) => void;
   onScanNow: () => Promise<void>;
   onAskRepo: (repo: string, prNumber: number | null) => void;
+  onAskPrompt: (prompt: string) => void;
   onCreateGoal: (input: {
     title: string;
     successCriteria?: string;
+    domain?: LifeDomain;
     repo?: string | null;
     cadenceMinutes?: number;
   }) => Promise<void>;
   onUpdateGoal: (id: string, patch: { status?: GoalStatus }) => Promise<void>;
   onDeleteGoal: (id: string) => Promise<void>;
   onRunGoal: (id: string) => Promise<void>;
+  onCreateTask: (input: {
+    title: string;
+    domain?: LifeDomain;
+    priority?: TaskPriority;
+    dueAt?: string | null;
+  }) => Promise<void>;
+  onUpdateTask: (
+    id: string,
+    patch: Partial<{ status: TaskStatus; priority: TaskPriority }>,
+  ) => Promise<void>;
+  onDeleteTask: (id: string) => Promise<void>;
+  onUpdateConnector: (
+    id: ConnectorId,
+    patch: Partial<{
+      enabled: boolean;
+      transport: ConnectorTransport;
+      config: Partial<ConnectorConfig>;
+    }>,
+  ) => Promise<void>;
+  onSyncConnector: (id: ConnectorId) => Promise<void>;
+  onSyncAllConnectors: () => Promise<void>;
+  onRunBriefingNow: () => Promise<void>;
+  onCreateMcpServer: (input: {
+    name: string;
+    transport: McpTransport;
+    url?: string | null;
+    command?: string | null;
+    args?: string[];
+  }) => Promise<void>;
+  onUpdateMcpServer: (
+    id: string,
+    patch: Partial<{ enabled: boolean; autoApproveReadOnly: boolean }>,
+  ) => Promise<void>;
+  onDeleteMcpServer: (id: string) => Promise<void>;
+  onRefreshMcpServer: (id: string) => Promise<void>;
+  onDiscoverMcpServers: () => Promise<DiscoveredMcpServer[]>;
+  onImportMcpServer: (entry: DiscoveredMcpServer) => Promise<void>;
   onCreateSchedule: (input: {
     title: string;
     prompt: string;
@@ -93,8 +150,12 @@ export function ThreadsRail({
   threadStreams,
   watched,
   goals,
+  tasks,
   schedules,
   memory,
+  connectors,
+  mcpServers,
+  personalContext,
   traces,
   runtime,
   availableClis,
@@ -115,10 +176,24 @@ export function ThreadsRail({
   onRemoveWatched,
   onScanNow,
   onAskRepo,
+  onAskPrompt,
   onCreateGoal,
   onUpdateGoal,
   onDeleteGoal,
   onRunGoal,
+  onCreateTask,
+  onUpdateTask,
+  onDeleteTask,
+  onUpdateConnector,
+  onSyncConnector,
+  onSyncAllConnectors,
+  onRunBriefingNow,
+  onCreateMcpServer,
+  onUpdateMcpServer,
+  onDeleteMcpServer,
+  onRefreshMcpServer,
+  onDiscoverMcpServers,
+  onImportMcpServer,
   onCreateSchedule,
   onToggleSchedule,
   onDeleteSchedule,
@@ -135,12 +210,35 @@ export function ThreadsRail({
   const [scanning, setScanning] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
 
+  // Personal Inbox form state
+  const [taskTitle, setTaskTitle] = useState("");
+  const [taskDomain, setTaskDomain] = useState<LifeDomain>("personal");
+  const [taskPriority, setTaskPriority] = useState<TaskPriority>("normal");
+  const [taskDue, setTaskDue] = useState("");
+  const [showDoneTasks, setShowDoneTasks] = useState(false);
+
   // Goals form state
   const [goalTitle, setGoalTitle] = useState("");
   const [goalCriteria, setGoalCriteria] = useState("");
+  const [goalDomain, setGoalDomain] = useState<LifeDomain>("personal");
   const [goalRepo, setGoalRepo] = useState("");
   const [goalCadence, setGoalCadence] = useState(1440);
   const [runningGoalId, setRunningGoalId] = useState<string | null>(null);
+
+  // Connectors & MCP Bridge state
+  const [syncingConnId, setSyncingConnId] = useState<string | null>(null);
+  const [runningBriefing, setRunningBriefing] = useState(false);
+  const [icsDraft, setIcsDraft] = useState("");
+  const [gmailQueryDraft, setGmailQueryDraft] = useState<string | null>(null);
+  const [showGmailQuery, setShowGmailQuery] = useState(false);
+  const [discoveredMcp, setDiscoveredMcp] = useState<DiscoveredMcpServer[]>([]);
+  const [discoveringMcp, setDiscoveringMcp] = useState(false);
+  const [showAddMcp, setShowAddMcp] = useState(false);
+  const [mcpName, setMcpName] = useState("");
+  const [mcpTransport, setMcpTransport] = useState<McpTransport>("http");
+  const [mcpUrl, setMcpUrl] = useState("");
+  const [mcpCmd, setMcpCmd] = useState("");
+  const [expandedMcpId, setExpandedMcpId] = useState<string | null>(null);
 
   // Schedules form state
   const [schTitle, setSchTitle] = useState("");
@@ -157,11 +255,25 @@ export function ThreadsRail({
 
   const threadScrollRef = useRef<HTMLDivElement | null>(null);
   const replyInputRef = useRef<HTMLInputElement | null>(null);
+  const wasThreadStreamingRef = useRef<Record<string, boolean>>({});
+  const streamedThreadChatIdsRef = useRef<Set<string>>(new Set());
 
   const activeThread = openThreadId
     ? threads.find((t) => t.id === openThreadId) ?? null
     : null;
   const activeThreadStream = activeThread ? threadStreams[activeThread.id] ?? "" : "";
+
+  if (activeThread) {
+    if (activeThreadStream.length > 0) {
+      wasThreadStreamingRef.current[activeThread.id] = true;
+    } else if (wasThreadStreamingRef.current[activeThread.id]) {
+      const last = activeThread.chat[activeThread.chat.length - 1];
+      if (last?.role === "assistant") {
+        streamedThreadChatIdsRef.current.add(last.id);
+      }
+      wasThreadStreamingRef.current[activeThread.id] = false;
+    }
+  }
   const activeThreadQueuedItems = activeThread
     ? runtime.queuedThreadMessages?.[activeThread.id] ?? []
     : [];
@@ -171,6 +283,9 @@ export function ThreadsRail({
       activeThread.chat.some((c) => c.role === "user")
     : false;
   const activeGoalCount = goals.filter((g) => g.status === "active").length;
+  const openTasks = tasks.filter((t) => t.status !== "done");
+  const doneTasks = tasks.filter((t) => t.status === "done");
+  const lifeBadgeCount = openTasks.length + activeGoalCount;
 
   useEffect(() => {
     if (openThreadId) setTab("hilos");
@@ -229,6 +344,21 @@ export function ThreadsRail({
     }
   };
 
+  const handleAddTask = async (e: FormEvent) => {
+    e.preventDefault();
+    const title = taskTitle.trim();
+    if (!title) return;
+    await onCreateTask({
+      title,
+      domain: taskDomain,
+      priority: taskPriority,
+      dueAt: taskDue.trim() || null,
+    });
+    setTaskTitle("");
+    setTaskDue("");
+    setTaskPriority("normal");
+  };
+
   const handleAddGoal = async (e: FormEvent) => {
     e.preventDefault();
     const title = goalTitle.trim();
@@ -236,12 +366,46 @@ export function ThreadsRail({
     await onCreateGoal({
       title,
       successCriteria: goalCriteria.trim() || undefined,
-      repo: goalRepo.trim() || null,
+      domain: goalDomain,
+      repo: goalDomain === "dev" ? goalRepo.trim() || null : null,
       cadenceMinutes: goalCadence,
     });
     setGoalTitle("");
     setGoalCriteria("");
     setGoalRepo("");
+  };
+
+  const handleDiscoverMcp = async () => {
+    setDiscoveringMcp(true);
+    try {
+      const list = await onDiscoverMcpServers();
+      setDiscoveredMcp(list);
+    } finally {
+      setDiscoveringMcp(false);
+    }
+  };
+
+  const handleAddMcp = async (e: FormEvent) => {
+    e.preventDefault();
+    const name = mcpName.trim();
+    if (!name) return;
+    if (mcpTransport === "http") {
+      if (!mcpUrl.trim()) return;
+      await onCreateMcpServer({ name, transport: "http", url: mcpUrl.trim() });
+    } else {
+      const parts = mcpCmd.trim().split(/\s+/).filter(Boolean);
+      if (parts.length === 0) return;
+      await onCreateMcpServer({
+        name,
+        transport: "stdio",
+        command: parts[0],
+        args: parts.slice(1),
+      });
+    }
+    setMcpName("");
+    setMcpUrl("");
+    setMcpCmd("");
+    setShowAddMcp(false);
   };
 
   const handleAddSchedule = async (e: FormEvent) => {
@@ -365,10 +529,10 @@ export function ThreadsRail({
             className={`rail-tab ${tab === "objetivos" ? "active" : ""}`}
             onClick={() => setTab("objetivos")}
           >
-            <span>Objetivos</span>
-            {activeGoalCount > 0 && (
+            <span>Vida</span>
+            {lifeBadgeCount > 0 && (
               <span className="mono" style={{ color: "var(--ink-3)" }}>
-                {activeGoalCount}
+                {lifeBadgeCount}
               </span>
             )}
           </button>
@@ -774,10 +938,11 @@ export function ThreadsRail({
                 );
               }
 
+              const skipEnterAnim = streamedThreadChatIdsRef.current.has(entry.id);
               return (
                 <div
                   key={entry.id}
-                  className="prose-text msg-enter"
+                  className={skipEnterAnim ? "prose-text" : "prose-text msg-enter"}
                   style={{ fontSize: 13.5 }}
                 >
                   <RichText text={entry.text} />
@@ -796,7 +961,7 @@ export function ThreadsRail({
                 <span
                   className="mono"
                   style={{
-                    background: "#ffffff",
+                    background: "var(--bg-elevated)",
                     border: "1px solid var(--hairline)",
                     borderRadius: 999,
                     padding: "4px 12px",
@@ -995,7 +1160,7 @@ export function ThreadsRail({
         </div>
       )}
 
-      {/* TAB 2: OBJETIVOS (GOALS) & SCHEDULES (ALWAYS-ON) */}
+      {/* TAB 2: PERSONAL INBOX, DOMAIN GOALS & SCHEDULES */}
       {tab === "objetivos" && (
         <div
           style={{
@@ -1007,15 +1172,255 @@ export function ThreadsRail({
             gap: 18,
           }}
         >
-          {/* Persistent Goals */}
+          {/* Personal Inbox Tasks */}
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                padding: "0 4px",
+              }}
+            >
+              <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-2)" }}>
+                Inbox de pendientes ({openTasks.length})
+              </span>
+              {doneTasks.length > 0 && (
+                <button
+                  type="button"
+                  className="btn-ghost mono"
+                  style={{ fontSize: 11, padding: "2px 6px" }}
+                  onClick={() => setShowDoneTasks((v) => !v)}
+                >
+                  {showDoneTasks
+                    ? "Ocultar hechos"
+                    : `Hechos (${doneTasks.length})`}
+                </button>
+              )}
+            </div>
+
+            {openTasks.length === 0 ? (
+              <div
+                className="soft-surface"
+                style={{ padding: 11, fontSize: 12, color: "var(--ink-3)" }}
+              >
+                Sin pendientes abiertos. Anotá uno abajo o decile al chat{" "}
+                <em>"anotame pagar el seguro el viernes"</em>.
+              </div>
+            ) : (
+              openTasks.map((tk) => {
+                const isOverdue =
+                  Boolean(tk.dueAt) && Date.parse(tk.dueAt!) < Date.now();
+                return (
+                  <div key={tk.id} className="banner-box task-row">
+                    <button
+                      type="button"
+                      className="task-check"
+                      title="Marcar completado"
+                      onClick={() => void onUpdateTask(tk.id, { status: "done" })}
+                    />
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div
+                        style={{
+                          fontSize: 12.5,
+                          fontWeight: 500,
+                          color: "var(--ink-1)",
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        {tk.priority === "high" && (
+                          <span
+                            title="Prioridad alta"
+                            style={{
+                              width: 6,
+                              height: 6,
+                              borderRadius: 999,
+                              background: "var(--sig-err)",
+                              flexShrink: 0,
+                            }}
+                          />
+                        )}
+                        <span>{tk.title}</span>
+                      </div>
+                      <div
+                        className="mono"
+                        style={{
+                          fontSize: 11,
+                          color: isOverdue ? "var(--sig-err)" : "var(--ink-3)",
+                          marginTop: 2,
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <span className="domain-pill">
+                          {lifeDomainLabel(tk.domain)}
+                        </span>
+                        {tk.dueAt && (
+                          <span>
+                            {isOverdue ? "vencida · " : ""}
+                            {formatShortTime(tk.dueAt)}
+                          </span>
+                        )}
+                        {tk.source === "gmail" && <span>· gmail</span>}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      title="Eliminar pendiente"
+                      style={{ fontSize: 11, padding: "2px 6px", color: "var(--ink-3)" }}
+                      onClick={() => void onDeleteTask(tk.id)}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                );
+              })
+            )}
+
+            {showDoneTasks && doneTasks.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                {doneTasks.slice(0, 8).map((tk) => (
+                  <div
+                    key={tk.id}
+                    className="soft-surface task-row"
+                    style={{ opacity: 0.65, padding: "7px 10px" }}
+                  >
+                    <button
+                      type="button"
+                      className="task-check is-done"
+                      title="Reabrir"
+                      onClick={() => void onUpdateTask(tk.id, { status: "open" })}
+                    >
+                      ✓
+                    </button>
+                    <span
+                      style={{
+                        flex: 1,
+                        fontSize: 12,
+                        textDecoration: "line-through",
+                        color: "var(--ink-2)",
+                      }}
+                    >
+                      {tk.title}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ fontSize: 11, padding: "2px 5px", color: "var(--ink-3)" }}
+                      onClick={() => void onDeleteTask(tk.id)}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <form
+              onSubmit={(e) => void handleAddTask(e)}
+              style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 2 }}
+            >
+              <input
+                type="text"
+                value={taskTitle}
+                onChange={(e) => setTaskTitle(e.target.value)}
+                placeholder="Nuevo pendiente (ej. Llamar al médico, pagar expensas)"
+                style={{
+                  width: "100%",
+                  fontSize: 12,
+                  padding: "7px 10px",
+                  borderRadius: 8,
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--hairline-strong)",
+                  outline: "none",
+                }}
+              />
+              <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                <select
+                  value={taskDomain}
+                  onChange={(e) => setTaskDomain(e.target.value as LifeDomain)}
+                  style={{
+                    fontSize: 11.5,
+                    padding: "6px 7px",
+                    borderRadius: 8,
+                    background: "var(--bg-elevated)",
+                    border: "1px solid var(--hairline)",
+                    color: "var(--ink-2)",
+                  }}
+                >
+                  {LIFE_DOMAINS.map((d) => (
+                    <option key={d} value={d}>
+                      {lifeDomainLabel(d)}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={taskPriority}
+                  onChange={(e) => setTaskPriority(e.target.value as TaskPriority)}
+                  style={{
+                    fontSize: 11.5,
+                    padding: "6px 7px",
+                    borderRadius: 8,
+                    background: "var(--bg-elevated)",
+                    border: "1px solid var(--hairline)",
+                    color: "var(--ink-2)",
+                  }}
+                >
+                  <option value="normal">Normal</option>
+                  <option value="high">Alta</option>
+                  <option value="low">Baja</option>
+                </select>
+                <input
+                  type="text"
+                  className="mono"
+                  value={taskDue}
+                  onChange={(e) => setTaskDue(e.target.value)}
+                  placeholder="+2h o YYYY-MM-DD"
+                  style={{
+                    flex: 1,
+                    minWidth: 96,
+                    fontSize: 11.5,
+                    padding: "6px 8px",
+                    borderRadius: 8,
+                    background: "var(--bg-elevated)",
+                    border: "1px solid var(--hairline)",
+                    outline: "none",
+                  }}
+                />
+                <button
+                  type="submit"
+                  className="btn-outline"
+                  style={{ padding: "6px 10px" }}
+                >
+                  Anotar
+                </button>
+              </div>
+            </form>
+          </div>
+
+          {/* Persistent Goals by Life Domain */}
+          <div
+            style={{
+              borderTop: "1px solid var(--hairline)",
+              paddingTop: 14,
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+            }}
+          >
             <div style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-2)", padding: "0 4px" }}>
               Objetivos persistentes ({goals.length})
             </div>
 
             {goals.length === 0 ? (
               <div className="soft-surface" style={{ padding: 12, fontSize: 12, color: "var(--ink-3)" }}>
-                Define metas continuas (ej. mantener CI en verde o subir cobertura) para que el agente las evalúe periódicamente.
+                Define metas continuas por área (salud, finanzas, personal o dev) para que el agente haga seguimiento periódico.
               </div>
             ) : (
               goals.map((g) => (
@@ -1029,9 +1434,25 @@ export function ThreadsRail({
                       <div style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-1)" }}>
                         {g.title}
                       </div>
-                      <div className="mono" style={{ fontSize: 11, color: "var(--ink-3)", marginTop: 2 }}>
-                        {g.status} · {cadenceLabel(g.cadenceMinutes)}
-                        {g.repo ? ` · ${g.repo}` : ""}
+                      <div
+                        className="mono"
+                        style={{
+                          fontSize: 11,
+                          color: "var(--ink-3)",
+                          marginTop: 3,
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <span className="domain-pill">
+                          {lifeDomainLabel(g.domain)}
+                        </span>
+                        <span>
+                          {g.status} · {cadenceLabel(g.cadenceMinutes)}
+                          {g.repo ? ` · ${g.repo}` : ""}
+                        </span>
                       </div>
                     </div>
                     <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
@@ -1110,13 +1531,13 @@ export function ThreadsRail({
                 type="text"
                 value={goalTitle}
                 onChange={(e) => setGoalTitle(e.target.value)}
-                placeholder="Nuevo objetivo (ej. Mantener PRs sin checks rotos)"
+                placeholder="Nuevo objetivo (ej. Entrenar 4 veces/semana, cerrar balance)"
                 style={{
                   width: "100%",
                   fontSize: 12,
                   padding: "7px 10px",
                   borderRadius: 8,
-                  background: "#ffffff",
+                  background: "var(--bg-elevated)",
                   border: "1px solid var(--hairline-strong)",
                   outline: "none",
                 }}
@@ -1131,29 +1552,49 @@ export function ThreadsRail({
                   fontSize: 12,
                   padding: "7px 10px",
                   borderRadius: 8,
-                  background: "#ffffff",
+                  background: "var(--bg-elevated)",
                   border: "1px solid var(--hairline)",
                   outline: "none",
                 }}
               />
-              <div style={{ display: "flex", gap: 6 }}>
-                <input
-                  type="text"
-                  className="mono"
-                  value={goalRepo}
-                  onChange={(e) => setGoalRepo(e.target.value)}
-                  placeholder="owner/repo (opc.)"
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <select
+                  value={goalDomain}
+                  onChange={(e) => setGoalDomain(e.target.value as LifeDomain)}
                   style={{
-                    flex: 1,
-                    minWidth: 0,
                     fontSize: 12,
-                    padding: "7px 10px",
+                    padding: "7px 8px",
                     borderRadius: 8,
-                    background: "#ffffff",
+                    background: "var(--bg-elevated)",
                     border: "1px solid var(--hairline)",
-                    outline: "none",
+                    color: "var(--ink-2)",
                   }}
-                />
+                >
+                  {LIFE_DOMAINS.map((d) => (
+                    <option key={d} value={d}>
+                      {lifeDomainLabel(d)}
+                    </option>
+                  ))}
+                </select>
+                {goalDomain === "dev" && (
+                  <input
+                    type="text"
+                    className="mono"
+                    value={goalRepo}
+                    onChange={(e) => setGoalRepo(e.target.value)}
+                    placeholder="owner/repo (opc.)"
+                    style={{
+                      flex: 1,
+                      minWidth: 100,
+                      fontSize: 12,
+                      padding: "7px 10px",
+                      borderRadius: 8,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--hairline)",
+                      outline: "none",
+                    }}
+                  />
+                )}
                 <select
                   value={goalCadence}
                   onChange={(e) => setGoalCadence(Number(e.target.value))}
@@ -1161,7 +1602,7 @@ export function ThreadsRail({
                     fontSize: 12,
                     padding: "7px 8px",
                     borderRadius: 8,
-                    background: "#ffffff",
+                    background: "var(--bg-elevated)",
                     border: "1px solid var(--hairline)",
                     color: "var(--ink-2)",
                   }}
@@ -1171,7 +1612,7 @@ export function ThreadsRail({
                   <option value={360}>Cada 6h</option>
                   <option value={1440}>Diario</option>
                 </select>
-                <button type="submit" className="btn-outline" style={{ padding: "7px 10px" }}>
+                <button type="submit" className="btn-outline" style={{ padding: "7px 10px", marginLeft: "auto" }}>
                   Crear
                 </button>
               </div>
@@ -1257,7 +1698,7 @@ export function ThreadsRail({
                   fontSize: 12,
                   padding: "7px 10px",
                   borderRadius: 8,
-                  background: "#ffffff",
+                  background: "var(--bg-elevated)",
                   border: "1px solid var(--hairline-strong)",
                   outline: "none",
                 }}
@@ -1272,7 +1713,7 @@ export function ThreadsRail({
                   fontSize: 12,
                   padding: "7px 10px",
                   borderRadius: 8,
-                  background: "#ffffff",
+                  background: "var(--bg-elevated)",
                   border: "1px solid var(--hairline)",
                   outline: "none",
                 }}
@@ -1290,7 +1731,7 @@ export function ThreadsRail({
                     fontSize: 12,
                     padding: "7px 10px",
                     borderRadius: 8,
-                    background: "#ffffff",
+                    background: "var(--bg-elevated)",
                     border: "1px solid var(--hairline)",
                     outline: "none",
                   }}
@@ -1432,7 +1873,7 @@ export function ThreadsRail({
         </div>
       )}
 
-      {/* TAB 4: CONTEXTO (REPOS, PRS, LOCAL CLIS, OBSERVABILITY TRACES) */}
+      {/* TAB 4: CONTEXTO (CONNECTORS, MCP BRIDGE, REPOS, CLIS, TRACES) */}
       {tab === "contexto" && (
         <div
           style={{
@@ -1444,7 +1885,631 @@ export function ThreadsRail({
             gap: 18,
           }}
         >
+          {/* Personal Connectors: Google Calendar & Gmail */}
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 6,
+                padding: "0 4px",
+              }}
+            >
+              <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-2)" }}>
+                Conectores personales
+              </span>
+              <div style={{ display: "flex", gap: 4 }}>
+                <button
+                  type="button"
+                  className="btn-outline"
+                  disabled={runningBriefing}
+                  style={{ fontSize: 11, padding: "3px 8px" }}
+                  onClick={async () => {
+                    setRunningBriefing(true);
+                    try {
+                      await onRunBriefingNow();
+                    } finally {
+                      setTimeout(() => setRunningBriefing(false), 600);
+                    }
+                  }}
+                >
+                  {runningBriefing ? "Generando…" : "Briefing"}
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost mono"
+                  disabled={syncingConnId !== null}
+                  style={{ fontSize: 11, padding: "3px 7px" }}
+                  onClick={async () => {
+                    setSyncingConnId("all");
+                    try {
+                      await onSyncAllConnectors();
+                    } finally {
+                      setSyncingConnId(null);
+                    }
+                  }}
+                >
+                  {syncingConnId === "all" ? "Sync…" : "Sincronizar"}
+                </button>
+              </div>
+            </div>
+
+            {connectors.map((c) => {
+              const dotColor =
+                !c.enabled
+                  ? "var(--ink-3)"
+                  : c.status === "ok"
+                    ? "var(--sig-ok)"
+                    : c.status === "syncing" || c.status === "warn"
+                      ? "var(--sig-warn)"
+                      : "var(--sig-err)";
+              const isBusy = syncingConnId === c.id || c.status === "syncing";
+              return (
+                <div
+                  key={c.id}
+                  className="banner-box"
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    opacity: c.enabled ? 1 : 0.65,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                      <span
+                        style={{
+                          width: 7,
+                          height: 7,
+                          borderRadius: 999,
+                          background: dotColor,
+                          flexShrink: 0,
+                        }}
+                      />
+                      <div style={{ minWidth: 0 }}>
+                        <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-1)" }}>
+                          {c.name}
+                        </span>
+                        {c.config.accountHint && (
+                          <div
+                            className="mono"
+                            style={{
+                              fontSize: 10.5,
+                              color: "var(--ink-3)",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {c.config.accountHint}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                      <button
+                        type="button"
+                        className="btn-ghost mono"
+                        disabled={!c.enabled || isBusy}
+                        style={{ fontSize: 11, padding: "2px 6px" }}
+                        onClick={async () => {
+                          setSyncingConnId(c.id);
+                          try {
+                            await onSyncConnector(c.id);
+                          } finally {
+                            setSyncingConnId(null);
+                          }
+                        }}
+                      >
+                        {isBusy ? "…" : "↻"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost mono"
+                        style={{ fontSize: 11, padding: "2px 6px" }}
+                        onClick={() =>
+                          void onUpdateConnector(c.id, { enabled: !c.enabled })
+                        }
+                      >
+                        {c.enabled ? "On" : "Off"}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 6,
+                      fontSize: 11.5,
+                      color: "var(--ink-3)",
+                    }}
+                  >
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {c.summary}
+                    </span>
+                    <select
+                      value={c.transport}
+                      onChange={(e) =>
+                        void onUpdateConnector(c.id, {
+                          transport: e.target.value as ConnectorTransport,
+                        })
+                      }
+                      className="mono"
+                      style={{
+                        fontSize: 10.5,
+                        padding: "2px 6px",
+                        borderRadius: 6,
+                        border: "1px solid var(--hairline)",
+                        background: "var(--bg-soft)",
+                        color: "var(--ink-2)",
+                      }}
+                    >
+                      <option value="claude_mcp">claude mcp</option>
+                      <option value="agy_plugin">agy plugin</option>
+                      {c.id === "gcalendar" && <option value="ics">ics (0 tokens)</option>}
+                      <option value="mcp">mcp puente</option>
+                    </select>
+                  </div>
+
+                  {c.id === "gcalendar" && c.transport === "ics" && (
+                    <div style={{ display: "flex", gap: 4 }}>
+                      <input
+                        type="text"
+                        className="mono"
+                        value={icsDraft || c.config.icsUrl || ""}
+                        onChange={(e) => setIcsDraft(e.target.value)}
+                        placeholder="https://calendar.google.com/calendar/ical/.../basic.ics"
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          fontSize: 11,
+                          padding: "5px 8px",
+                          borderRadius: 6,
+                          border: "1px solid var(--hairline)",
+                          outline: "none",
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="btn-outline"
+                        style={{ fontSize: 11, padding: "4px 8px" }}
+                        onClick={() =>
+                          void onUpdateConnector("gcalendar", {
+                            config: { icsUrl: icsDraft.trim() || null },
+                          })
+                        }
+                      >
+                        Guardar
+                      </button>
+                    </div>
+                  )}
+
+                  {c.id === "gmail" && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      <button
+                        type="button"
+                        className="btn-ghost mono"
+                        style={{
+                          fontSize: 10.5,
+                          padding: "1px 4px",
+                          alignSelf: "flex-start",
+                          color: "var(--ink-3)",
+                        }}
+                        onClick={() => {
+                          setGmailQueryDraft(
+                            c.config.gmailQuery ??
+                              "is:unread newer_than:3d -category:promotions -category:social",
+                          );
+                          setShowGmailQuery((v) => !v);
+                        }}
+                      >
+                        {showGmailQuery ? "Ocultar filtro" : "Filtro de búsqueda ▾"}
+                      </button>
+                      {showGmailQuery && (
+                        <div style={{ display: "flex", gap: 4 }}>
+                          <input
+                            type="text"
+                            className="mono"
+                            value={
+                              gmailQueryDraft ??
+                              c.config.gmailQuery ??
+                              "is:unread newer_than:3d -category:promotions -category:social"
+                            }
+                            onChange={(e) => setGmailQueryDraft(e.target.value)}
+                            placeholder="is:unread"
+                            style={{
+                              flex: 1,
+                              minWidth: 0,
+                              fontSize: 11,
+                              padding: "5px 8px",
+                              borderRadius: 6,
+                              border: "1px solid var(--hairline)",
+                              outline: "none",
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn-outline"
+                            style={{ fontSize: 11, padding: "4px 8px" }}
+                            onClick={async () => {
+                              await onUpdateConnector("gmail", {
+                                config: {
+                                  gmailQuery:
+                                    gmailQueryDraft?.trim() || "is:unread",
+                                },
+                              });
+                              setShowGmailQuery(false);
+                            }}
+                          >
+                            Guardar
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {c.lastError && (
+                    <div className="mono" style={{ fontSize: 10.5, color: "var(--sig-err)" }}>
+                      {c.lastError}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+
+            {/* Live Calendar & Gmail previews */}
+            {personalContext.calendar.events.length > 0 && (
+              <div className="soft-surface" style={{ padding: "9px 11px", display: "flex", flexDirection: "column", gap: 5 }}>
+                <div className="mono" style={{ fontSize: 11, color: "var(--ink-3)" }}>
+                  Agenda próxima ({personalContext.calendar.events.length})
+                </div>
+                {personalContext.calendar.events.slice(0, 4).map((ev) => (
+                  <button
+                    key={ev.id}
+                    type="button"
+                    className="btn-ghost"
+                    style={{
+                      textAlign: "left",
+                      padding: "4px 6px",
+                      fontSize: 12,
+                      display: "flex",
+                      justifyContent: "space-between",
+                      gap: 8,
+                    }}
+                    onClick={() =>
+                      onAskPrompt(`Dame detalles y preparación para el evento "${ev.title}" (${ev.start}).`)
+                    }
+                  >
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "var(--ink-1)" }}>
+                      {ev.title}
+                    </span>
+                    <span className="mono" style={{ fontSize: 11, color: "var(--ink-3)", flexShrink: 0 }}>
+                      {ev.allDay ? ev.start.slice(5, 10) : formatShortTime(ev.start)}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {personalContext.gmail.messages.length > 0 && (
+              <div className="soft-surface" style={{ padding: "9px 11px", display: "flex", flexDirection: "column", gap: 5 }}>
+                <div className="mono" style={{ fontSize: 11, color: "var(--ink-3)" }}>
+                  Gmail destacado ({personalContext.gmail.unreadCount} sin leer)
+                </div>
+                {personalContext.gmail.messages.slice(0, 4).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    className="btn-ghost"
+                    style={{
+                      textAlign: "left",
+                      padding: "4px 6px",
+                      fontSize: 12,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 1,
+                    }}
+                    onClick={() =>
+                      onAskPrompt(
+                        `Resumí el correo de ${m.from} con asunto "${m.subject}" y decime si conviene crear un borrador o pasarlo al Inbox.`,
+                      )
+                    }
+                  >
+                    <span style={{ color: "var(--ink-1)", fontWeight: m.needsReply ? 500 : 400, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", width: "100%" }}>
+                      {m.subject}
+                    </span>
+                    <span className="mono" style={{ fontSize: 10.5, color: "var(--ink-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", width: "100%" }}>
+                      {m.from}
+                      {m.needsReply ? " · responder" : ""}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* MCP Bridge Servers */}
+          <div
+            style={{
+              borderTop: "1px solid var(--hairline)",
+              paddingTop: 14,
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 6,
+                padding: "0 4px",
+              }}
+            >
+              <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-2)" }}>
+                MCP Bridge ({mcpServers.length})
+              </span>
+              <div style={{ display: "flex", gap: 4 }}>
+                <button
+                  type="button"
+                  className="btn-ghost mono"
+                  disabled={discoveringMcp}
+                  style={{ fontSize: 11, padding: "2px 6px" }}
+                  onClick={() => void handleDiscoverMcp()}
+                >
+                  {discoveringMcp ? "Buscando…" : "Detectar locales"}
+                </button>
+                <button
+                  type="button"
+                  className="btn-outline"
+                  style={{ fontSize: 11, padding: "2px 7px" }}
+                  onClick={() => setShowAddMcp((v) => !v)}
+                >
+                  {showAddMcp ? "Cerrar" : "+ MCP"}
+                </button>
+              </div>
+            </div>
+
+            {discoveredMcp.length > 0 && (
+              <div className="soft-surface" style={{ padding: 8, display: "flex", flexDirection: "column", gap: 6 }}>
+                <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-3)" }}>
+                  MCPs detectados en esta PC
+                </div>
+                {discoveredMcp.map((d) => (
+                  <div
+                    key={`${d.source}-${d.name}`}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      fontSize: 12,
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <span style={{ fontWeight: 500, color: "var(--ink-1)" }}>{d.name}</span>{" "}
+                      <span className="mono" style={{ fontSize: 10.5, color: "var(--ink-3)" }}>
+                        ({d.transport})
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-outline"
+                      disabled={d.alreadyImported}
+                      style={{ fontSize: 11, padding: "3px 8px", flexShrink: 0 }}
+                      onClick={async () => {
+                        await onImportMcpServer(d);
+                        setDiscoveredMcp((prev) =>
+                          prev.map((x) =>
+                            x.name === d.name ? { ...x, alreadyImported: true } : x,
+                          ),
+                        );
+                      }}
+                    >
+                      {d.alreadyImported ? "Importado ✓" : "Importar"}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {showAddMcp && (
+              <form
+                onSubmit={(e) => void handleAddMcp(e)}
+                className="soft-surface"
+                style={{ padding: 10, display: "flex", flexDirection: "column", gap: 6 }}
+              >
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    type="text"
+                    value={mcpName}
+                    onChange={(e) => setMcpName(e.target.value)}
+                    placeholder="Nombre (ej. rutina)"
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      fontSize: 12,
+                      padding: "6px 8px",
+                      borderRadius: 7,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--hairline-strong)",
+                      outline: "none",
+                    }}
+                  />
+                  <select
+                    value={mcpTransport}
+                    onChange={(e) => setMcpTransport(e.target.value as McpTransport)}
+                    className="mono"
+                    style={{
+                      fontSize: 11.5,
+                      padding: "6px 7px",
+                      borderRadius: 7,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--hairline)",
+                    }}
+                  >
+                    <option value="http">HTTP</option>
+                    <option value="stdio">stdio</option>
+                  </select>
+                </div>
+                {mcpTransport === "http" ? (
+                  <input
+                    type="text"
+                    className="mono"
+                    value={mcpUrl}
+                    onChange={(e) => setMcpUrl(e.target.value)}
+                    placeholder="https://servidor.ejemplo/mcp"
+                    style={{
+                      width: "100%",
+                      fontSize: 11.5,
+                      padding: "6px 8px",
+                      borderRadius: 7,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--hairline)",
+                      outline: "none",
+                    }}
+                  />
+                ) : (
+                  <input
+                    type="text"
+                    className="mono"
+                    value={mcpCmd}
+                    onChange={(e) => setMcpCmd(e.target.value)}
+                    placeholder="npx -y @modelcontextprotocol/server-..."
+                    style={{
+                      width: "100%",
+                      fontSize: 11.5,
+                      padding: "6px 8px",
+                      borderRadius: 7,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--hairline)",
+                      outline: "none",
+                    }}
+                  />
+                )}
+                <button type="submit" className="btn-primary" style={{ padding: "6px 10px", alignSelf: "flex-end" }}>
+                  Conectar MCP
+                </button>
+              </form>
+            )}
+
+            {mcpServers.length === 0 ? (
+              <div className="soft-surface" style={{ padding: 11, fontSize: 12, color: "var(--ink-3)" }}>
+                Sin servidores MCP conectados todavía. Tocá <strong>Detectar locales</strong> para importar tus MCPs (ej. rutina) o sumá uno con <strong>+ MCP</strong>.
+              </div>
+            ) : (
+              mcpServers.map((s) => {
+                const isOpen = expandedMcpId === s.id;
+                const dot =
+                  !s.enabled
+                    ? "var(--ink-3)"
+                    : s.status === "ok"
+                      ? "var(--sig-ok)"
+                      : s.status === "syncing"
+                        ? "var(--sig-warn)"
+                        : "var(--sig-err)";
+                return (
+                  <div key={s.id} className="banner-box" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{
+                          padding: "2px 4px",
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 7,
+                          minWidth: 0,
+                          textAlign: "left",
+                        }}
+                        onClick={() => setExpandedMcpId(isOpen ? null : s.id)}
+                      >
+                        <span style={{ width: 7, height: 7, borderRadius: 999, background: dot, flexShrink: 0 }} />
+                        <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-1)" }}>{s.name}</span>
+                        <span className="mono" style={{ fontSize: 11, color: "var(--ink-3)" }}>
+                          {s.tools.length} tools
+                        </span>
+                      </button>
+                      <div style={{ display: "flex", gap: 3, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="btn-ghost mono"
+                          style={{ fontSize: 11, padding: "2px 6px" }}
+                          title="Actualizar herramientas"
+                          onClick={() => void onRefreshMcpServer(s.id)}
+                        >
+                          ↻
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost mono"
+                          style={{ fontSize: 11, padding: "2px 6px" }}
+                          onClick={() => void onUpdateMcpServer(s.id, { enabled: !s.enabled })}
+                        >
+                          {s.enabled ? "On" : "Off"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          style={{ fontSize: 11, padding: "2px 5px", color: "var(--ink-3)" }}
+                          onClick={() => void onDeleteMcpServer(s.id)}
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    </div>
+
+                    {s.lastError && (
+                      <div className="mono" style={{ fontSize: 10.5, color: "var(--sig-err)" }}>
+                        {s.lastError}
+                      </div>
+                    )}
+
+                    {isOpen && s.tools.length > 0 && (
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 4, paddingTop: 2 }}>
+                        {s.tools.map((t) => (
+                          <span
+                            key={t.name}
+                            className="domain-pill mono"
+                            title={
+                              t.readOnlyHint
+                                ? `${t.description || t.name} (lectura automática)`
+                                : `${t.description || t.name} (requiere aprobación)`
+                            }
+                          >
+                            {t.name}
+                            {!t.readOnlyHint ? "*" : ""}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* GitHub Watched Repos & PRs */}
+          <div
+            style={{
+              borderTop: "1px solid var(--hairline)",
+              paddingTop: 14,
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+            }}
+          >
             <div
               style={{
                 display: "flex",
@@ -1579,7 +2644,7 @@ export function ThreadsRail({
                 fontSize: 12,
                 padding: "8px 10px",
                 borderRadius: 8,
-                background: "#ffffff",
+                background: "var(--bg-elevated)",
                 border: "1px solid var(--hairline-strong)",
                 color: "var(--ink-1)",
                 outline: "none",
@@ -1598,7 +2663,7 @@ export function ThreadsRail({
                   fontSize: 12,
                   padding: "8px 10px",
                   borderRadius: 8,
-                  background: "#ffffff",
+                  background: "var(--bg-elevated)",
                   border: "1px solid var(--hairline)",
                   color: "var(--ink-1)",
                   outline: "none",
@@ -1727,7 +2792,7 @@ export function ThreadsRail({
                     style={{
                       padding: "6px 8px",
                       borderRadius: 8,
-                      background: "#ffffff",
+                      background: "var(--bg-elevated)",
                       border: "1px solid var(--hairline)",
                       display: "flex",
                       flexDirection: "column",

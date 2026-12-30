@@ -8,6 +8,8 @@ export type BotMood =
 
 export type SphereFinish = "obsidiana" | "porcelana" | "grafito" | "aurora";
 
+export type ThemeMode = "dark" | "light" | "system";
+
 export type ProviderId = "claude" | "codex" | "agy" | "opencode";
 
 export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
@@ -38,6 +40,7 @@ export type ModelCatalogMap = Record<ProviderId, ProviderModelCatalog>;
 export interface BotConfig {
   name: string;
   finish: SphereFinish;
+  theme: ThemeMode;
   paused: boolean;
   provider: ProviderId;
   model: string;
@@ -130,8 +133,17 @@ export interface DecisionCard {
   threadTitle: string;
   question: string;
   optionLabel: string;
+  rejectLabel?: string;
+  detailLines?: string[];
   chosen: boolean;
-  actionType: "spawn_fix" | "approve_thread" | "custom";
+  rejected?: boolean;
+  actionType:
+    | "spawn_fix"
+    | "approve_thread"
+    | "approve_action"
+    | "add_task"
+    | "create_draft"
+    | "custom";
   payload?: Record<string, unknown>;
 }
 
@@ -187,6 +199,8 @@ export interface OrchestratorMessage {
 export type MemoryFileName =
   | "AGENTS.md"
   | "projects.md"
+  | "personal.md"
+  | "routines.md"
   | "preferences.md"
   | "feedback.md";
 
@@ -200,7 +214,14 @@ export interface MemoryFile {
 
 export interface MemorySignal {
   id: string;
-  kind: "approval" | "rejection" | "thread_outcome" | "goal_update" | "user_note";
+  kind:
+    | "approval"
+    | "rejection"
+    | "thread_outcome"
+    | "goal_update"
+    | "task_update"
+    | "connector_event"
+    | "user_note";
   summary: string;
   detail: string;
   processed: boolean;
@@ -211,7 +232,12 @@ export interface MemorySignal {
 
 export type ScheduleKind = "cron" | "once";
 export type ScheduleOrigin = "user" | "agent" | "system";
-export type ScheduleAction = "orchestrator_prompt" | "dreaming" | "github_scan";
+export type ScheduleAction =
+  | "orchestrator_prompt"
+  | "dreaming"
+  | "github_scan"
+  | "daily_briefing"
+  | "connector_sync";
 
 export interface AgentSchedule {
   id: string;
@@ -229,7 +255,15 @@ export interface AgentSchedule {
   createdAt: string;
 }
 
-// ==================== BLOCK 4: GOALS ====================
+// ==================== BLOCK 4: GOALS, LIFE DOMAINS & PERSONAL INBOX ====================
+
+export type LifeDomain =
+  | "dev"
+  | "personal"
+  | "salud"
+  | "finanzas"
+  | "hogar"
+  | "aprendizaje";
 
 export type GoalStatus = "active" | "paused" | "completed";
 
@@ -238,6 +272,7 @@ export interface AgentGoal {
   title: string;
   description: string;
   successCriteria: string;
+  domain: LifeDomain;
   repo: string | null;
   status: GoalStatus;
   progressNote: string;
@@ -248,6 +283,159 @@ export interface AgentGoal {
   updatedAt: string;
 }
 
+export type TaskPriority = "low" | "normal" | "high";
+export type TaskStatus = "open" | "done" | "snoozed";
+export type TaskSource = "user" | "agent" | "gmail" | "calendar";
+
+export interface PersonalTask {
+  id: string;
+  title: string;
+  notes: string;
+  domain: LifeDomain;
+  priority: TaskPriority;
+  status: TaskStatus;
+  dueAt: string | null;
+  source: TaskSource;
+  sourceRef: string | null;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+}
+
+// ==================== BLOCK 4B: CONNECTORS, MCP BRIDGE & APPROVALS ====================
+
+export type ConnectorId = "gcalendar" | "gmail";
+export type ConnectorTransport = "claude_mcp" | "agy_plugin" | "ics" | "mcp";
+export type ConnectorHealth = "ok" | "warn" | "err" | "disabled" | "syncing";
+
+export interface ConnectorConfig {
+  icsUrl?: string | null;
+  mcpServerId?: string | null;
+  lookaheadDays?: number;
+  gmailQuery?: string;
+  accountHint?: string | null;
+}
+
+export interface ConnectorState {
+  id: ConnectorId;
+  name: string;
+  description: string;
+  enabled: boolean;
+  transport: ConnectorTransport;
+  status: ConnectorHealth;
+  syncIntervalMs: number;
+  lastSyncAt: string | null;
+  lastError: string | null;
+  summary: string;
+  config: ConnectorConfig;
+}
+
+export type McpTransport = "http" | "stdio";
+
+export interface McpToolInfo {
+  name: string;
+  description: string;
+  readOnlyHint: boolean;
+  inputSchema?: Record<string, unknown>;
+}
+
+export interface McpServerState {
+  id: string;
+  name: string;
+  transport: McpTransport;
+  url: string | null;
+  command: string | null;
+  args: string[];
+  headers: Record<string, string>;
+  enabled: boolean;
+  autoApproveReadOnly: boolean;
+  status: ConnectorHealth;
+  tools: McpToolInfo[];
+  lastSyncAt: string | null;
+  lastError: string | null;
+  createdAt: string;
+}
+
+export interface DiscoveredMcpServer {
+  source: "agy" | "claude";
+  name: string;
+  transport: McpTransport;
+  url: string | null;
+  command: string | null;
+  args: string[];
+  alreadyImported: boolean;
+}
+
+export interface CalendarEventSummary {
+  id: string;
+  title: string;
+  start: string;
+  end: string;
+  allDay: boolean;
+  location: string | null;
+  attendees: string[];
+  meetLink: string | null;
+  calendarName: string | null;
+}
+
+export interface CalendarConflict {
+  eventA: string;
+  eventB: string;
+  overlapStart: string;
+}
+
+export interface GmailMessageSummary {
+  id: string;
+  threadId: string | null;
+  from: string;
+  subject: string;
+  snippet: string;
+  date: string;
+  unread: boolean;
+  important: boolean;
+  needsReply: boolean;
+}
+
+export interface PersonalContextSnapshot {
+  calendar: {
+    events: CalendarEventSummary[];
+    conflicts: CalendarConflict[];
+    syncedAt: string | null;
+  };
+  gmail: {
+    messages: GmailMessageSummary[];
+    unreadCount: number;
+    syncedAt: string | null;
+  };
+}
+
+export type PendingActionKind =
+  | "gcalendar_create"
+  | "gcalendar_update"
+  | "gcalendar_delete"
+  | "gmail_send"
+  | "gmail_reply"
+  | "mcp_call";
+
+export type PendingActionStatus =
+  | "pending"
+  | "approved"
+  | "rejected"
+  | "executed"
+  | "error";
+
+export interface PendingAction {
+  id: string;
+  kind: PendingActionKind;
+  title: string;
+  summary: string;
+  payload: Record<string, unknown>;
+  status: PendingActionStatus;
+  resultText: string | null;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
 // ==================== BLOCK 5: OBSERVABILITY & RUNTIME ====================
 
 export type TraceKind =
@@ -256,7 +444,9 @@ export type TraceKind =
   | "goal_review"
   | "schedule"
   | "dreaming"
-  | "approval";
+  | "approval"
+  | "connector"
+  | "briefing";
 
 export type TraceTrigger =
   | "user"
@@ -264,6 +454,8 @@ export type TraceTrigger =
   | "schedule"
   | "subagent"
   | "goal"
+  | "connector"
+  | "briefing"
   | "manual";
 
 export type TraceStatus =
@@ -323,11 +515,35 @@ export interface DaemonSnapshot {
   runtime: RuntimeState;
   watched: WatchedTarget[];
   goals: AgentGoal[];
+  tasks: PersonalTask[];
   schedules: AgentSchedule[];
   memory: MemoryFile[];
+  connectors: ConnectorState[];
+  mcpServers: McpServerState[];
+  personalContext: PersonalContextSnapshot;
+  pendingActions: PendingAction[];
   traces: RunTrace[];
   messages: OrchestratorMessage[];
   threads: AgentThread[];
+}
+
+export type NotificationKind =
+  | "schedule"
+  | "task_due"
+  | "goal"
+  | "briefing"
+  | "calendar"
+  | "gmail"
+  | "github"
+  | "system";
+
+export interface AgentNotification {
+  id: number;
+  title: string;
+  body: string;
+  kind: NotificationKind;
+  threadId?: string;
+  createdAt: string;
 }
 
 export type DaemonEvent =
@@ -339,8 +555,13 @@ export type DaemonEvent =
   | { type: "runtime.updated"; data: RuntimeState }
   | { type: "watched.updated"; data: WatchedTarget[] }
   | { type: "goals.updated"; data: AgentGoal[] }
+  | { type: "tasks.updated"; data: PersonalTask[] }
   | { type: "schedules.updated"; data: AgentSchedule[] }
   | { type: "memory.updated"; data: MemoryFile[] }
+  | { type: "connectors.updated"; data: ConnectorState[] }
+  | { type: "mcp.updated"; data: McpServerState[] }
+  | { type: "personalContext.updated"; data: PersonalContextSnapshot }
+  | { type: "approvals.updated"; data: PendingAction[] }
   | { type: "trace.updated"; data: RunTrace }
   | { type: "orchestrator.message"; data: OrchestratorMessage }
   | { type: "orchestrator.message.updated"; data: OrchestratorMessage }
@@ -348,4 +569,14 @@ export type DaemonEvent =
   | { type: "thread.created"; data: AgentThread }
   | { type: "thread.updated"; data: AgentThread }
   | { type: "thread.stream"; data: { threadId: string; text: string; done: boolean } }
-  | { type: "notification"; data: { title: string; body: string; threadId?: string } };
+  | {
+      type: "notification";
+      data: {
+        id?: number;
+        title: string;
+        body: string;
+        kind?: NotificationKind;
+        threadId?: string;
+        createdAt?: string;
+      };
+    };

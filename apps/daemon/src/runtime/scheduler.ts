@@ -1,4 +1,8 @@
-import type { AgentGoal, AgentSchedule } from "@agente-proactivo/shared";
+import type {
+  AgentGoal,
+  AgentSchedule,
+  PersonalTask,
+} from "@agente-proactivo/shared";
 import type { Store } from "../db";
 
 function matchCronField(
@@ -134,14 +138,15 @@ export class AgentScheduler {
     private readonly callbacks: {
       onScheduleDue: (schedule: AgentSchedule) => Promise<void>;
       onGoalDue: (goal: AgentGoal) => Promise<void>;
+      onTaskDue?: (task: PersonalTask) => Promise<void>;
       onSchedulesUpdated: () => void;
       onGoalsUpdated: () => void;
     },
   ) {}
 
   ensureDefaultSchedules(): void {
-    const existing = this.store.getSchedule("sys_dreaming");
-    if (!existing) {
+    const existingDream = this.store.getSchedule("sys_dreaming");
+    if (!existingDream) {
       this.store.createSchedule({
         id: "sys_dreaming",
         title: "Dreaming de memoria",
@@ -150,6 +155,22 @@ export class AgentScheduler {
         prompt: "Consolida señales recientes en memoria Markdown.",
         cronExpr: "0 3,15 * * *",
         nextRunAt: computeNextCronRun("0 3,15 * * *"),
+        enabled: true,
+        createdBy: "system",
+      });
+    }
+
+    const existingBriefing = this.store.getSchedule("sys_briefing");
+    if (!existingBriefing) {
+      this.store.createSchedule({
+        id: "sys_briefing",
+        title: "Briefing matutino",
+        kind: "cron",
+        action: "daily_briefing",
+        prompt:
+          "Genera un briefing matutino conciso con agenda del día, correos importantes, pendientes del Inbox, objetivos activos y estado de PRs.",
+        cronExpr: "30 8 * * *",
+        nextRunAt: computeNextCronRun("30 8 * * *"),
         enabled: true,
         createdBy: "system",
       });
@@ -171,16 +192,34 @@ export class AgentScheduler {
     }
   }
 
-  async tick(now = new Date()): Promise<{ schedulesRun: number; goalsRun: number }> {
-    if (this.ticking) return { schedulesRun: 0, goalsRun: 0 };
-    if (this.store.getConfig().paused) return { schedulesRun: 0, goalsRun: 0 };
+  async tick(now = new Date()): Promise<{
+    schedulesRun: number;
+    goalsRun: number;
+    tasksReminded: number;
+  }> {
+    if (this.ticking) return { schedulesRun: 0, goalsRun: 0, tasksReminded: 0 };
+    if (this.store.getConfig().paused) {
+      return { schedulesRun: 0, goalsRun: 0, tasksReminded: 0 };
+    }
 
     this.ticking = true;
     let schedulesRun = 0;
     let goalsRun = 0;
+    let tasksReminded = 0;
 
     try {
       const nowIso = now.toISOString();
+
+      // Zero-cost reminders for Inbox tasks whose dueAt has arrived
+      if (this.callbacks.onTaskDue) {
+        const dueTasks = this.store.listDueTasksToRemind(nowIso);
+        for (const task of dueTasks) {
+          if (this.store.getConfig().paused) break;
+          this.store.markTaskReminded(task.id, nowIso);
+          await this.callbacks.onTaskDue(task);
+          tasksReminded++;
+        }
+      }
 
       const dueSchedules = this.store.listDueSchedules(nowIso);
       for (const sch of dueSchedules) {
@@ -229,7 +268,7 @@ export class AgentScheduler {
       this.ticking = false;
     }
 
-    return { schedulesRun, goalsRun };
+    return { schedulesRun, goalsRun, tasksReminded };
   }
 
   async runScheduleNow(id: string): Promise<AgentSchedule | null> {
