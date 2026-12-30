@@ -2,18 +2,29 @@ import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import {
   getEffectiveThreadModelConfig,
+  isConnectorId,
+  isLifeDomain,
   isProviderId,
+  isTaskPriority,
+  isTaskStatus,
+  lifeDomainLabel,
   type AgentGoal,
   type AgentSchedule,
   type AgentThread,
   type BotConfig,
   type BotMood,
+  type DecisionCard,
   type EffortLevel,
   type GoalStatus,
+  type LifeDomain,
   type MemoryFileName,
   type MobileInstallCard,
+  type NotificationKind,
   type OrchestratorActionResult,
   type OrchestratorMessage,
+  type PendingAction,
+  type PendingActionKind,
+  type PersonalTask,
   type ProviderId,
   type QueuedMessageItem,
   type RemoteAccessInfo,
@@ -28,6 +39,8 @@ import {
   buildRemoteAccessInfo,
   type DaemonRuntimeConfig,
 } from "./config";
+import type { CalendarAlert, GmailAlert } from "./connectors/google-bridge";
+import type { ConnectorManager } from "./connectors/manager";
 import type { Store } from "./db";
 import type { EventHub } from "./events";
 import type { GitHubIdentityService } from "./github/identity";
@@ -43,7 +56,7 @@ import {
   resolveRelativeOrIsoTime,
 } from "./runtime/scheduler";
 
-export const ORCHESTRATOR_HARNESS_VERSION = "v2-full-harness";
+export const ORCHESTRATOR_HARNESS_VERSION = "v3-personal-connectors";
 
 /**
  * Only explicitly allowlisted write commands may be executed when the user
@@ -85,6 +98,7 @@ export interface GoalCreateDirective {
   title: string;
   description: string;
   successCriteria: string;
+  domain?: LifeDomain;
   repo: string | null;
   cadenceMinutes: number;
 }
@@ -115,9 +129,9 @@ const GOAL_CREATE_RE = /<goal_create>\s*([\s\S]*?)\s*<\/goal_create>/gi;
 const GOAL_UPDATE_RE = /<goal_update>\s*([\s\S]*?)\s*<\/goal_update>/gi;
 const APP_ACTION_RE = /<app_action>\s*([\s\S]*?)\s*<\/app_action>/gi;
 const ALIAS_ACTION_RE =
-  /<(memory_write|watch_add|watch_all_repos|watch_remove|github_scan|config_update|mobile_setup|show_mobile_qr|build_android)>\s*([\s\S]*?)\s*<\/\1>/gi;
+  /<(memory_write|watch_add|watch_all_repos|watch_remove|github_scan|config_update|mobile_setup|show_mobile_qr|build_android|task_add|task_update|task_complete|task_delete|connector_sync|connector_toggle|briefing_now|mcp_call|gmail_draft|gmail_send|gmail_reply|gcalendar_create|gcalendar_update|gcalendar_delete)>\s*([\s\S]*?)\s*<\/\1>/gi;
 const PARTIAL_DIRECTIVE_TAIL_RE =
-  /<(?:app_action|spawn_thread|schedule|goal_create|goal_update|memory_write|watch_add|watch_all_repos|watch_remove|github_scan|config_update|mobile_setup|show_mobile_qr|build_android)[\s\S]*$/i;
+  /<(?:app_action|spawn_thread|schedule|goal_create|goal_update|memory_write|watch_add|watch_all_repos|watch_remove|github_scan|config_update|mobile_setup|show_mobile_qr|build_android|task_add|task_update|task_complete|task_delete|connector_sync|connector_toggle|briefing_now|mcp_call|gmail_draft|gmail_send|gmail_reply|gcalendar_create|gcalendar_update|gcalendar_delete)[\s\S]*$/i;
 const PARTIAL_OPENING_TAG_RE = /<[a-z_]{0,18}$/i;
 
 function parseJsonPayload(raw: string): Record<string, unknown> | null {
@@ -231,6 +245,7 @@ export function parseOrchestratorDirectives(
     if (!obj) return "";
     const title = typeof obj.title === "string" ? obj.title.trim() : "";
     if (!title) return "";
+    const rawDomain = typeof obj.domain === "string" ? obj.domain.trim().toLowerCase() : "";
     goalCreates.push({
       title,
       description:
@@ -239,6 +254,7 @@ export function parseOrchestratorDirectives(
         typeof obj.successCriteria === "string"
           ? obj.successCriteria.trim()
           : "",
+      domain: isLifeDomain(rawDomain) ? rawDomain : undefined,
       repo:
         typeof obj.repo === "string" && obj.repo.trim()
           ? obj.repo.trim()
@@ -317,32 +333,35 @@ export function parseOrchestratorDirectives(
 
 function buildOrchestratorSystemPrompt(botName: string): string {
   return [
-    `Eres ${botName}, un agente persistente, autónomo y proactivo que opera sobre esta app mediante su harness de acciones.`,
+    `Eres ${botName}, un agente persistente, autónomo y proactivo que acompaña la vida personal y técnica del usuario mediante su harness de acciones y conectores.`,
     "Responde siempre en español natural, directo y conciso en Markdown limpio.",
     "",
     "Principios clave del harness:",
-    "1. HAZLO TÚ, NO SE LO PIDAS AL USUARIO: Tienes acciones reales (<app_action>) para operar toda la app (vigilar repos, guardar en tu memoria Markdown, activar Tailscale, mostrar el QR para instalar la app Android, compilar el APK, cambiar ajustes, pausar/reanudar, lanzar scans, manejar objetivos y schedules). Nunca le digas al usuario que configure algo a mano si tú puedes ejecutarlo con <app_action>.",
-    "2. USA EL CONTEXTO AUTO-DESCUBIERTO: El bloque [Contexto actual] ya incluye tu usuario y repositorios de GitHub sacados automáticamente de `gh`, tus repos vigilados, objetivos, schedules, memoria, estado de Tailscale/APK Android y los últimos resultados de hilos. Nunca pidas el owner de GitHub si ya figura en [Contexto actual].",
-    "3. NO lances hilos (<spawn_thread>) para saludos, charla casual, preguntas que ya puedes contestar con [Contexto actual] ni para operaciones de la app que resuelve <app_action>.",
-    "4. SOLO lanza un hilo (<spawn_thread>) para tareas técnicas profundas que requieran leer/modificar código, analizar PRs/CI en detalle o correr comandos en un repo.",
-    "5. Nunca inventes archivos, ramas ni datos que no estén en [Contexto actual] o en la conversación.",
+    "1. HAZLO TÚ, NO SE LO PIDAS AL USUARIO: Tienes acciones reales (<app_action>) para operar toda la app (anotar pendientes en el Inbox, guardar en tu memoria Markdown personal/técnica, sincronizar Google Calendar y Gmail, lanzar briefings, llamar herramientas MCP de solo lectura, proponer borradores/envíos/eventos con confirmación, vigilar repos, activar Tailscale, compilar APK, cambiar ajustes, manejar objetivos y schedules). Nunca pidas al usuario que configure algo a mano si puedes ejecutarlo con <app_action>.",
+    "2. USA EL CONTEXTO AUTO-DESCUBIERTO: El bloque [Contexto actual] ya incluye la fecha/hora local, tu agenda de Google Calendar, correos de Gmail, Inbox de pendientes personales, servidores MCP y herramientas disponibles, objetivos por dominio, schedules, memoria persistente, GitHub (`gh`) y estado Android.",
+    "3. GOBERNANZA DE ESCRITURAS EXTERNAS: Las acciones locales (Inbox, memoria, objetivos, schedules) y los borradores de Gmail (`gmail_draft`) se ejecutan directo. En cambio, enviar/responder mails (`gmail_send`/`gmail_reply`), crear/modificar/borrar eventos en Calendar (`gcalendar_*`) y llamar herramientas MCP de escritura (`*`) generan automáticamente una tarjeta de confirmación (`Permitir` / `Cancelar`) — explícalo claramente al emitirlas.",
+    "4. NO lances hilos (<spawn_thread>) para saludos, charla casual, preguntas contestables con [Contexto actual] ni operaciones de <app_action>. SOLO lanza un hilo para tareas técnicas profundas que requieran leer/modificar código, analizar PRs/CI o correr comandos largos.",
+    "5. Nunca inventes eventos, correos, archivos, ramas ni datos que no estén en [Contexto actual] o en la conversación.",
     "",
-    "Acciones disponibles (emite una o varias etiquetas al final de tu respuesta con JSON válido; se ejecutan automáticamente y se ocultan al usuario):",
-    '- Vigilar un repo o PR (acepta "repo" sin owner, el harness lo resuelve con gh): <app_action>{"action":"watch_add","spec":"owner/repo o repo o repo#12","localPath":null}</app_action>',
-    '- Vigilar TODOS los repos activos de GitHub del usuario: <app_action>{"action":"watch_all_repos","includeArchived":false,"includePrivate":true}</app_action>',
-    '- Dejar de vigilar uno o todos los repos: <app_action>{"action":"watch_remove","spec":"owner/repo o repo","all":false}</app_action>',
-    '- Escanear ahora los repos/PRs vigilados: <app_action>{"action":"github_scan"}</app_action>',
-    '- Guardar o actualizar tu memoria persistente (AGENTS.md | projects.md | preferences.md | feedback.md): <app_action>{"action":"memory_write","file":"projects.md","mode":"append","content":"- Dato concreto a recordar"}</app_action>',
-    '- Consolidar memoria ahora (Dreaming): <app_action>{"action":"memory_dream"}</app_action>',
-    '- Ayudar a descargar/instalar la app Android (activa Tailscale si está apagado, compila el APK si falta y muestra el QR + enlace directo aquí en el chat): <app_action>{"action":"mobile_setup","enableTailscale":true,"buildIfMissing":true}</app_action>',
-    '- Recompilar el APK Android en segundo plano: <app_action>{"action":"build_android"}</app_action>',
-    '- Cambiar configuración de la app (nombre, acabado obsidiana|porcelana|grafito|aurora, tailscaleEnabled, provider, model, effort, threadUseMainModel, maxConcurrentThreads, dailyBudgetUsd, paused): <app_action>{"action":"config_update","tailscaleEnabled":true}</app_action>',
-    '- Rotar token remoto de Tailscale: <app_action>{"action":"rotate_token"}</app_action>',
-    '- Pausar todo (kill switch) o reanudar: <app_action>{"action":"kill_switch"}</app_action> / <app_action>{"action":"resume_runtime"}</app_action>',
-    '- Eliminar/ejecutar objetivo o gestionar schedule/hilo: <app_action>{"action":"goal_delete","id":"gl_..."}</app_action>, <app_action>{"action":"goal_run","id":"gl_..."}</app_action>, <app_action>{"action":"schedule_toggle","id":"sch_...","enabled":false}</app_action>, <app_action>{"action":"schedule_delete","id":"sch_..."}</app_action>, <app_action>{"action":"thread_cancel","id":"th_..."}</app_action>',
-    '- Delegar tarea de código/PR a un hilo: <spawn_thread>{"title":"Título corto","prompt":"Instrucción completa","repo":"owner/repo o repo o null","prNumber":null,"goalId":null,"readOnly":true}</spawn_thread>',
-    '- Agendar recordatorio o cron: <schedule>{"title":"Título","prompt":"Qué revisar","runAt":"+2h o ISO","cron":null,"goalId":null}</schedule>',
-    '- Crear/actualizar objetivo continuo: <goal_create>{"title":"Objetivo","description":"Contexto","successCriteria":"Criterio","repo":null,"cadenceMinutes":1440}</goal_create> y <goal_update>{"id":"gl_...","status":"active|paused|completed","progressNote":"Avance"}</goal_update>',
+    "Acciones disponibles (emite una o varias etiquetas al final con JSON válido; se ejecutan y se ocultan al usuario):",
+    '- Inbox personal (pendientes rápidos):',
+    '  - Agregar: <app_action>{"action":"task_add","title":"Pagar seguro","domain":"finanzas","priority":"high","dueAt":"2026-12-30T18:00:00 o +2h o null","notes":""}</app_action>',
+    '  - Completar / reabrir / editar / borrar: <app_action>{"action":"task_complete","id":"tk_... o título"}</app_action>, <app_action>{"action":"task_update","id":"tk_...","status":"open|done|snoozed","dueAt":"...","priority":"low|normal|high"}</app_action>, <app_action>{"action":"task_delete","id":"tk_..."}</app_action>',
+    '- Conectores (Google Calendar, Gmail) y Briefing:',
+    '  - Sincronizar ahora: <app_action>{"action":"connector_sync","id":"gcalendar|gmail|all"}</app_action>',
+    '  - Activar/pausar conector: <app_action>{"action":"connector_toggle","id":"gcalendar|gmail","enabled":true}</app_action>',
+    '  - Ejecutar briefing matutino ahora: <app_action>{"action":"briefing_now"}</app_action>',
+    '  - Crear borrador seguro en Gmail (no envía): <app_action>{"action":"gmail_draft","to":"persona@mail.com","subject":"Asunto","body":"Texto del borrador"}</app_action>',
+    '  - Enviar/responder mail (pide aprobación al usuario): <app_action>{"action":"gmail_send","to":"persona@mail.com","subject":"Asunto","body":"Texto"}</app_action> / <app_action>{"action":"gmail_reply","messageId":"id","body":"Respuesta"}</app_action>',
+    '  - Crear/actualizar/borrar evento en Google Calendar (pide aprobación al usuario): <app_action>{"action":"gcalendar_create","title":"Dentista","start":"ISO-8601","end":"ISO-8601","location":"","attendees":[]}</app_action> / `gcalendar_update` / `gcalendar_delete`',
+    '- MCP Bridge (reutiliza servidores MCP conectados; lectura corre directo, escritura pide aprobación):',
+    '  - <app_action>{"action":"mcp_call","server":"nombre_o_id","tool":"nombre_tool","args":{}}</app_action>',
+    '- Memoria persistente (AGENTS.md | personal.md | routines.md | projects.md | preferences.md | feedback.md): <app_action>{"action":"memory_write","file":"personal.md","mode":"append","content":"- Dato concreto a recordar"}</app_action> y Dreaming: <app_action>{"action":"memory_dream"}</app_action>',
+    '- GitHub: `watch_add`, `watch_all_repos`, `watch_remove`, `github_scan`',
+    '- Android / Config / Gobernanza: `mobile_setup`, `build_android`, `config_update`, `rotate_token`, `kill_switch`, `resume_runtime`, `goal_delete`, `goal_run`, `schedule_toggle`, `schedule_delete`, `thread_cancel`',
+    '- Hilos técnicos: <spawn_thread>{"title":"Título corto","prompt":"Instrucción completa","repo":"owner/repo o null","prNumber":null,"goalId":null,"readOnly":true}</spawn_thread>',
+    '- Recordatorio o cron: <schedule>{"title":"Título","prompt":"Qué revisar","runAt":"+2h o ISO","cron":null,"goalId":null}</schedule>',
+    '- Objetivo continuo por dominio (personal|dev|salud|finanzas|hogar|aprendizaje): <goal_create>{"title":"Objetivo","domain":"personal","description":"Contexto","successCriteria":"Criterio","repo":null,"cadenceMinutes":1440}</goal_create> y <goal_update>{"id":"gl_...","status":"active|paused|completed","progressNote":"Avance"}</goal_update>',
     "Usa readOnly: true para diagnóstico/revisión y readOnly: false solo si piden editar código o preparar un fix.",
   ].join("\n");
 }
@@ -353,15 +372,27 @@ function buildOrchestratorUserPrompt(params: {
   config: BotConfig;
   remote: RemoteAccessInfo;
   githubContext: string;
+  personalConnectorsContext: string;
   includeInstructions: boolean;
   memoryContext: string;
   watched: WatchedTarget[];
   goals: AgentGoal[];
+  tasks: PersonalTask[];
   schedules: AgentSchedule[];
   threads: AgentThread[];
   recentConversation?: string;
   preamble?: string;
 }): string {
+  const now = new Date();
+  const nowLocal = now.toLocaleString("es-AR", {
+    weekday: "long",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+
   const watchedSummary =
     params.watched.length === 0
       ? "ninguno configurado"
@@ -382,16 +413,32 @@ function buildOrchestratorUserPrompt(params: {
       : activeGoals
           .map(
             (g) =>
-              `${g.id}: "${g.title}"${g.repo ? ` (${g.repo})` : ""} [meta: ${g.successCriteria || g.description || "continua"}]${g.progressNote ? ` · avance: ${g.progressNote}` : ""}`,
+              `${g.id} [${g.domain}]: "${g.title}"${g.repo ? ` (${g.repo})` : ""} [meta: ${g.successCriteria || g.description || "continua"}]${g.progressNote ? ` · avance: ${g.progressNote}` : ""}`,
           )
           .join("; ");
+
+  const openTasks = params.tasks.filter((t) => t.status === "open");
+  const tasksSummary =
+    openTasks.length === 0
+      ? "vacío"
+      : openTasks
+          .slice(0, 15)
+          .map((t) => {
+            const overdue =
+              t.dueAt && Date.parse(t.dueAt) < now.getTime() ? " [VENCIDA]" : "";
+            const due = t.dueAt ? ` · vence ${t.dueAt.slice(0, 16)}` : "";
+            const prio = t.priority === "high" ? " · alta" : "";
+            return `${t.id} [${t.domain}${prio}]: "${t.title}"${due}${overdue}`;
+          })
+          .join("; ") +
+        (openTasks.length > 15 ? ` (+${openTasks.length - 15} más)` : "");
 
   const activeSchedules = params.schedules.filter((s) => s.enabled);
   const schedulesSummary =
     activeSchedules.length === 0
       ? "ninguno"
       : activeSchedules
-          .slice(0, 6)
+          .slice(0, 8)
           .map(
             (s) =>
               `${s.id}: "${s.title}" (${s.kind === "cron" ? s.cronExpr : s.nextRunAt ?? "pendiente"})`,
@@ -436,14 +483,19 @@ function buildOrchestratorUserPrompt(params: {
   parts.push(
     [
       "[Contexto actual]",
+      `Fecha y hora local: ${nowLocal} (${now.toISOString()})`,
       `Identidad del agente: nombre=${params.botName}, acabado=${params.config.finish}, modelo=${params.config.provider}/${params.config.model} (${params.config.effort}), pausado=${params.config.paused ? "sí" : "no"}`,
-      `GitHub CLI (gh): ${params.githubContext}`,
-      `App Android / Remoto: ${mobileSummary}`,
-      `Repos/PRs vigilados (${params.watched.length}): ${watchedSummary}`,
+      `Inbox de pendientes abiertos (${openTasks.length}): ${tasksSummary}`,
+      params.personalConnectorsContext,
       `Objetivos activos: ${goalsSummary}`,
       `Schedules activos: ${schedulesSummary}`,
+      `GitHub CLI (gh): ${params.githubContext}`,
+      `Repos/PRs vigilados (${params.watched.length}): ${watchedSummary}`,
+      `App Android / Remoto: ${mobileSummary}`,
       `Hilos recientes: ${threadsSummary}`,
-    ].join("\n"),
+    ]
+      .filter(Boolean)
+      .join("\n"),
   );
   if (params.recentConversation) {
     parts.push(`[Resumen de conversación reciente]\n${params.recentConversation}`);
@@ -503,6 +555,7 @@ export class Orchestrator {
 
   private dreaming?: DreamingEngine;
   private github?: GitHubIdentityService;
+  private connectors?: ConnectorManager;
   private onScanGitHub?: () => Promise<void>;
   private androidBuildRunning = false;
 
@@ -517,10 +570,12 @@ export class Orchestrator {
   attachServices(services: {
     dreaming?: DreamingEngine;
     github?: GitHubIdentityService;
+    connectors?: ConnectorManager;
     onScanGitHub?: () => Promise<void>;
   }): void {
     this.dreaming = services.dreaming;
     this.github = services.github;
+    this.connectors = services.connectors;
     this.onScanGitHub = services.onScanGitHub;
   }
 
@@ -568,16 +623,45 @@ export class Orchestrator {
     this.events.emit({ type: "runtime.updated", data: this.getRuntimeState() });
   }
 
+  emitNotification(
+    title: string,
+    body: string,
+    opts: { kind?: NotificationKind; threadId?: string } = {},
+  ): void {
+    if (this.store.isClosed()) return;
+    const cleanBody = body.replace(/[#*_`>]+/g, "").replace(/\s+/g, " ").trim();
+    const persisted = this.store.recordNotification({
+      title,
+      body: cleanBody.slice(0, 320),
+      kind: opts.kind ?? "system",
+      threadId: opts.threadId,
+    });
+    this.events.emit({
+      type: "notification",
+      data: {
+        id: persisted.id,
+        title: persisted.title,
+        body: persisted.body,
+        kind: persisted.kind,
+        threadId: persisted.threadId,
+        createdAt: persisted.createdAt,
+      },
+    });
+  }
+
   setMood(next: BotMood, autoResetMs?: number): void {
     if (this.moodResetTimer) {
       clearTimeout(this.moodResetTimer);
       this.moodResetTimer = null;
     }
     this.mood = next;
+    if (this.store.isClosed()) return;
     this.events.emit({ type: "mood.changed", data: { mood: this.getMood() } });
 
     if (autoResetMs && next !== "paused" && next !== "idle") {
       this.moodResetTimer = setTimeout(() => {
+        this.moodResetTimer = null;
+        if (this.store.isClosed()) return;
         if (this.mood === next) {
           this.mood = "idle";
           this.events.emit({
@@ -596,6 +680,10 @@ export class Orchestrator {
     droppedQueued: number;
     config: ReturnType<Store["getConfig"]>;
   } {
+    if (this.moodResetTimer) {
+      clearTimeout(this.moodResetTimer);
+      this.moodResetTimer = null;
+    }
     const config = this.store.updateConfig({ paused: true });
     this.events.emit({ type: "config.updated", data: config });
     this.events.emit({ type: "mood.changed", data: { mood: "paused" } });
@@ -905,6 +993,8 @@ export class Orchestrator {
       await this.github.getProfile();
     }
     const githubContext = this.github?.formatForPrompt() ?? "no consultado";
+    const personalConnectorsContext =
+      this.connectors?.formatContextForOrchestrator() ?? "";
     const remote = buildRemoteAccessInfo(
       config,
       this.runtime.port,
@@ -912,6 +1002,7 @@ export class Orchestrator {
     );
     const watched = this.store.listWatched();
     const goals = this.store.listGoals();
+    const tasks = this.store.listTasks();
     const schedules = this.store.listSchedules();
     const recentThreads = this.store.listThreads().slice(0, 5);
     const memoryContext = this.memory?.buildPromptContext() ?? "";
@@ -951,10 +1042,12 @@ export class Orchestrator {
             config,
             remote,
             githubContext,
+            personalConnectorsContext,
             includeInstructions: config.provider !== "claude" && !sessionId,
             memoryContext,
             watched,
             goals,
+            tasks,
             schedules,
             threads: recentThreads,
             recentConversation: !sessionId ? recentConversation : undefined,
@@ -1006,12 +1099,16 @@ export class Orchestrator {
     const directives = parseOrchestratorDirectives(result.finalText);
     const actionResults: OrchestratorActionResult[] = [];
     let mobileCard: MobileInstallCard | undefined;
+    let actionDecisionCard: DecisionCard | undefined;
+    let actionFollowUpText: string | undefined;
 
-    // 0. Execute real harness app actions (repos, memory, mobile setup, config, etc.)
+    // 0. Execute real harness app actions (inbox, connectors, MCP, repos, memory, mobile, config)
     if (directives.appActions.length > 0) {
       const exec = await this.executeAppActions(directives.appActions);
       actionResults.push(...exec.results);
       if (exec.mobileCard) mobileCard = exec.mobileCard;
+      if (exec.decisionCard) actionDecisionCard = exec.decisionCard;
+      if (exec.followUpText) actionFollowUpText = exec.followUpText;
     }
 
     const refreshedWatched = this.store.listWatched();
@@ -1147,22 +1244,24 @@ export class Orchestrator {
       });
     }
 
-    // Clear live stream right before committing the final message to avoid visual duplication
+    const replyMessage = this.store.addOrchestratorMessage({
+      role: "bot",
+      text: directives.replyText,
+      followUpText: actionFollowUpText,
+      threadId: spawnedThreads[0]?.id ?? task.sourceThreadId ?? undefined,
+      goalId: linkedGoalId ?? undefined,
+      surface: task.surface,
+      decisionCard: actionDecisionCard,
+      actions: actionResults.length > 0 ? actionResults : undefined,
+      mobileCard,
+    });
+    // Emit the final message BEFORE clearing the live stream so clients swap
+    // atomically without a blank frame or thinking-indicator flash.
+    this.events.emit({ type: "orchestrator.message", data: replyMessage });
     this.events.emit({
       type: "orchestrator.stream",
       data: { text: "", done: true },
     });
-
-    const replyMessage = this.store.addOrchestratorMessage({
-      role: "bot",
-      text: directives.replyText,
-      threadId: spawnedThreads[0]?.id ?? task.sourceThreadId ?? undefined,
-      goalId: linkedGoalId ?? undefined,
-      surface: task.surface,
-      actions: actionResults.length > 0 ? actionResults : undefined,
-      mobileCard,
-    });
-    this.events.emit({ type: "orchestrator.message", data: replyMessage });
 
     const doneTrace = this.store.finishTrace(trace.id, {
       status: result.exitCode === 0 ? "ok" : "error",
@@ -1224,16 +1323,368 @@ export class Orchestrator {
   ): Promise<{
     results: OrchestratorActionResult[];
     mobileCard?: MobileInstallCard;
+    decisionCard?: DecisionCard;
+    followUpText?: string;
   }> {
     const results: OrchestratorActionResult[] = [];
     let mobileCard: MobileInstallCard | undefined;
+    let decisionCard: DecisionCard | undefined;
+    const followUpBlocks: string[] = [];
     let watchedMutated = false;
+    let tasksMutated = false;
+    let connectorsMutated = false;
+    let approvalsMutated = false;
+
+    const queueApproval = (params: {
+      kind: PendingActionKind;
+      title: string;
+      summary: string;
+      question: string;
+      optionLabel: string;
+      detailLines: string[];
+      payload: Record<string, unknown>;
+    }) => {
+      const pending = this.store.createPendingAction({
+        kind: params.kind,
+        title: params.title,
+        summary: params.summary,
+        payload: params.payload,
+      });
+      approvalsMutated = true;
+      decisionCard = {
+        threadTitle: params.title,
+        question: params.question,
+        optionLabel: params.optionLabel,
+        rejectLabel: "Cancelar",
+        detailLines: params.detailLines,
+        chosen: false,
+        rejected: false,
+        actionType: "approve_action",
+        payload: { actionId: pending.id },
+      };
+      results.push({
+        action: params.kind,
+        ok: true,
+        label: `Pendiente de confirmación: ${params.title}`,
+      });
+    };
 
     for (const item of actions) {
       const action = item.action.toLowerCase();
       const p = item.payload;
 
       try {
+        // ---- Personal Inbox Tasks ----
+        if (action === "task_add") {
+          const title = typeof p.title === "string" ? p.title.trim() : "";
+          if (!title) {
+            results.push({ action, ok: false, label: "Título vacío para tarea" });
+            continue;
+          }
+          const rawDomain = typeof p.domain === "string" ? p.domain.trim().toLowerCase() : "";
+          const rawPrio = typeof p.priority === "string" ? p.priority.trim().toLowerCase() : "";
+          const rawDue = typeof p.dueAt === "string" && p.dueAt.trim() ? p.dueAt.trim() : null;
+          const dueAt = rawDue ? resolveRelativeOrIsoTime(rawDue) ?? rawDue : null;
+          const created = this.store.createTask({
+            title,
+            notes: typeof p.notes === "string" ? p.notes : "",
+            domain: isLifeDomain(rawDomain) ? rawDomain : "personal",
+            priority: isTaskPriority(rawPrio) ? rawPrio : "normal",
+            dueAt,
+            source: "agent",
+          });
+          tasksMutated = true;
+          this.store.addMemorySignal({
+            kind: "task_update",
+            summary: `Pendiente anotado [${created.domain}]: ${created.title}`,
+            detail: created.dueAt ? `Vence: ${created.dueAt}` : created.notes,
+          });
+          results.push({
+            action,
+            ok: true,
+            label: `Anotado en Inbox: ${created.title}`,
+          });
+          continue;
+        }
+
+        if (action === "task_complete" || action === "task_update") {
+          const rawId =
+            (typeof p.id === "string" && p.id.trim()) ||
+            (typeof p.title === "string" && p.title.trim()) ||
+            "";
+          let target = rawId ? this.store.getTask(rawId) : null;
+          if (!target && rawId) {
+            const lower = rawId.toLowerCase();
+            target =
+              this.store
+                .listTasks()
+                .find((t) => t.title.toLowerCase().includes(lower)) ?? null;
+          }
+          if (!target) {
+            results.push({
+              action,
+              ok: false,
+              label: `Pendiente no encontrado: ${rawId}`,
+            });
+            continue;
+          }
+          const rawStatus =
+            action === "task_complete"
+              ? "done"
+              : typeof p.status === "string"
+                ? p.status.trim().toLowerCase()
+                : "";
+          const rawDomain = typeof p.domain === "string" ? p.domain.trim().toLowerCase() : "";
+          const rawPrio = typeof p.priority === "string" ? p.priority.trim().toLowerCase() : "";
+          const rawDue = typeof p.dueAt === "string" ? p.dueAt.trim() : undefined;
+          const updated = this.store.updateTask(target.id, {
+            title: typeof p.newTitle === "string" ? p.newTitle : undefined,
+            notes: typeof p.notes === "string" ? p.notes : undefined,
+            domain: isLifeDomain(rawDomain) ? rawDomain : undefined,
+            priority: isTaskPriority(rawPrio) ? rawPrio : undefined,
+            status: isTaskStatus(rawStatus) ? rawStatus : undefined,
+            dueAt:
+              rawDue === undefined
+                ? undefined
+                : rawDue === ""
+                  ? null
+                  : resolveRelativeOrIsoTime(rawDue) ?? rawDue,
+          });
+          tasksMutated = true;
+          if (updated && updated.status === "done") {
+            this.store.addMemorySignal({
+              kind: "task_update",
+              summary: `Pendiente completado [${updated.domain}]: ${updated.title}`,
+            });
+          }
+          results.push({
+            action,
+            ok: Boolean(updated),
+            label:
+              updated?.status === "done"
+                ? `Completado: ${updated.title}`
+                : `Pendiente actualizado: ${updated?.title ?? rawId}`,
+          });
+          continue;
+        }
+
+        if (action === "task_delete") {
+          const rawId = typeof p.id === "string" ? p.id.trim() : "";
+          const ok = rawId ? this.store.deleteTask(rawId) : false;
+          if (ok) tasksMutated = true;
+          results.push({
+            action,
+            ok,
+            label: ok ? `Pendiente ${rawId} eliminado` : `Pendiente no encontrado: ${rawId}`,
+          });
+          continue;
+        }
+
+        // ---- Connectors, Briefing & Governed Google / MCP Actions ----
+        if (action === "connector_toggle") {
+          const rawId = typeof p.id === "string" ? p.id.trim().toLowerCase() : "";
+          if (!isConnectorId(rawId)) {
+            results.push({ action, ok: false, label: `Conector desconocido: ${rawId}` });
+            continue;
+          }
+          const enabled = Boolean(p.enabled);
+          const updated = this.store.updateConnector(rawId, { enabled });
+          connectorsMutated = true;
+          results.push({
+            action,
+            ok: Boolean(updated),
+            label: updated
+              ? `${updated.name} ${enabled ? "activado" : "pausado"}`
+              : `No encontrado: ${rawId}`,
+          });
+          continue;
+        }
+
+        if (action === "connector_sync") {
+          const rawId = typeof p.id === "string" ? p.id.trim().toLowerCase() : "all";
+          if (!this.connectors) {
+            results.push({ action, ok: false, label: "Gestor de conectores no disponible" });
+            continue;
+          }
+          if (rawId === "all") {
+            const list = await this.connectors.syncAllEnabled({ trigger: "manual" });
+            results.push({
+              action,
+              ok: true,
+              label: `Conectores sincronizados (${list.filter((c) => c.enabled).length})`,
+            });
+          } else if (isConnectorId(rawId)) {
+            const updated = await this.connectors.syncConnector(rawId, { trigger: "manual" });
+            results.push({
+              action,
+              ok: updated?.status === "ok",
+              label: updated
+                ? `${updated.name}: ${updated.summary}`
+                : `Conector no encontrado: ${rawId}`,
+            });
+          } else {
+            results.push({ action, ok: false, label: `Conector inválido: ${rawId}` });
+          }
+          continue;
+        }
+
+        if (action === "briefing_now") {
+          void this.handleDailyBriefing("manual");
+          results.push({
+            action,
+            ok: true,
+            label: "Briefing matutino iniciado",
+          });
+          continue;
+        }
+
+        if (action === "gmail_draft") {
+          if (!this.connectors) {
+            results.push({ action, ok: false, label: "Conector de Gmail no disponible" });
+            continue;
+          }
+          const res = await this.connectors.executeDraft(p);
+          results.push({
+            action,
+            ok: res.ok,
+            label: res.ok ? "Borrador creado en Gmail" : "No se pudo crear borrador",
+            detail: res.text.slice(0, 200),
+          });
+          if (res.text) followUpBlocks.push(res.text);
+          continue;
+        }
+
+        if (action === "gmail_send" || action === "gmail_reply") {
+          const to = typeof p.to === "string" ? p.to.trim() : "";
+          const subject = typeof p.subject === "string" ? p.subject.trim() : "(respuesta)";
+          const bodyPreview =
+            typeof p.body === "string" ? p.body.trim().slice(0, 140) : "";
+          const detailLines = [
+            to ? `Para: ${to}` : "",
+            `Asunto: ${subject}`,
+            bodyPreview ? `Mensaje: ${bodyPreview}` : "",
+          ].filter(Boolean);
+          queueApproval({
+            kind: action,
+            title: action === "gmail_reply" ? "Responder correo en Gmail" : "Enviar correo por Gmail",
+            summary: `${to || "destinatario"} · ${subject}`,
+            question: `¿Confirmás ${action === "gmail_reply" ? "enviar esta respuesta" : "enviar este correo"} desde tu Gmail?`,
+            optionLabel: "Permitir y enviar",
+            detailLines,
+            payload: p,
+          });
+          continue;
+        }
+
+        if (
+          action === "gcalendar_create" ||
+          action === "gcalendar_update" ||
+          action === "gcalendar_delete"
+        ) {
+          const evTitle =
+            (typeof p.title === "string" && p.title.trim()) ||
+            (typeof p.summary === "string" && p.summary.trim()) ||
+            (typeof p.eventId === "string" && p.eventId.trim()) ||
+            "Evento";
+          const start = typeof p.start === "string" ? p.start.trim() : "";
+          const end = typeof p.end === "string" ? p.end.trim() : "";
+          const attendees = Array.isArray(p.attendees)
+            ? p.attendees.map(String).filter(Boolean)
+            : [];
+          const verb =
+            action === "gcalendar_create"
+              ? "Crear evento"
+              : action === "gcalendar_update"
+                ? "Actualizar evento"
+                : "Eliminar evento";
+          const detailLines = [
+            `Evento: ${evTitle}`,
+            start ? `Inicio: ${start}` : "",
+            end ? `Fin: ${end}` : "",
+            attendees.length > 0 ? `Invitados: ${attendees.join(", ")}` : "",
+          ].filter(Boolean);
+          queueApproval({
+            kind: action,
+            title: `${verb} en Google Calendar`,
+            summary: `${evTitle}${start ? ` (${start})` : ""}`,
+            question: `¿Confirmás **${verb.toLowerCase()}** en tu Google Calendar?`,
+            optionLabel: `Permitir · ${verb}`,
+            detailLines,
+            payload: p,
+          });
+          continue;
+        }
+
+        if (action === "mcp_call") {
+          const serverRef =
+            (typeof p.server === "string" && p.server.trim()) ||
+            (typeof p.serverId === "string" && p.serverId.trim()) ||
+            "";
+          const toolName = typeof p.tool === "string" ? p.tool.trim() : "";
+          const toolArgs =
+            p.args && typeof p.args === "object"
+              ? (p.args as Record<string, unknown>)
+              : {};
+          if (!this.connectors || !serverRef || !toolName) {
+            results.push({
+              action,
+              ok: false,
+              label: "Faltan server/tool para mcp_call",
+            });
+            continue;
+          }
+          const resolved = this.connectors.resolveMcpTool(serverRef, toolName);
+          if (!resolved) {
+            results.push({
+              action,
+              ok: false,
+              label: `Servidor MCP no encontrado: ${serverRef}`,
+            });
+            continue;
+          }
+          const isReadOnly =
+            resolved.server.autoApproveReadOnly &&
+            Boolean(resolved.tool?.readOnlyHint);
+          if (isReadOnly) {
+            const res = await this.connectors.callMcpTool(
+              resolved.server.id,
+              toolName,
+              toolArgs,
+            );
+            results.push({
+              action,
+              ok: res.ok,
+              label: `MCP ${resolved.server.name}.${toolName}`,
+              detail: res.text.slice(0, 200),
+            });
+            if (res.text) {
+              followUpBlocks.push(
+                `**Resultado MCP (${resolved.server.name}.${toolName}):**\n${res.text.slice(0, 1800)}`,
+              );
+            }
+          } else {
+            queueApproval({
+              kind: "mcp_call",
+              title: `MCP · ${resolved.server.name}.${toolName}`,
+              summary: `Ejecutar ${toolName} en ${resolved.server.name}`,
+              question: `¿Permitís ejecutar la herramienta de escritura \`${toolName}\` en el servidor MCP **${resolved.server.name}**?`,
+              optionLabel: `Permitir ${toolName}`,
+              detailLines: [
+                `Servidor: ${resolved.server.name}`,
+                `Herramienta: ${toolName}`,
+                `Argumentos: ${JSON.stringify(toolArgs).slice(0, 180)}`,
+              ],
+              payload: {
+                serverId: resolved.server.id,
+                server: resolved.server.name,
+                tool: toolName,
+                args: toolArgs,
+              },
+            });
+          }
+          continue;
+        }
+
         if (action === "watch_add") {
           const rawSpec =
             (typeof p.spec === "string" && p.spec.trim()) ||
@@ -1558,6 +2009,10 @@ export class Orchestrator {
             patch.finish = p.finish as SphereFinish;
             changes.push(`acabado → ${patch.finish}`);
           }
+          if (p.theme === "dark" || p.theme === "light" || p.theme === "system") {
+            patch.theme = p.theme;
+            changes.push(`tema → ${patch.theme}`);
+          }
           if (typeof p.tailscaleEnabled === "boolean") {
             patch.tailscaleEnabled = p.tailscaleEnabled;
             changes.push(
@@ -1800,9 +2255,33 @@ export class Orchestrator {
         data: this.store.listWatched(),
       });
     }
+    if (tasksMutated) {
+      this.events.emit({
+        type: "tasks.updated",
+        data: this.store.listTasks(),
+      });
+    }
+    if (connectorsMutated) {
+      this.events.emit({
+        type: "connectors.updated",
+        data: this.store.listConnectors(),
+      });
+    }
+    if (approvalsMutated) {
+      this.events.emit({
+        type: "approvals.updated",
+        data: this.store.listPendingActions(),
+      });
+    }
 
     this.emitRuntimeState();
-    return { results, mobileCard };
+    return {
+      results,
+      mobileCard,
+      decisionCard,
+      followUpText:
+        followUpBlocks.length > 0 ? followUpBlocks.join("\n\n") : undefined,
+    };
   }
 
   triggerAndroidBuild(): boolean {
@@ -1844,15 +2323,13 @@ export class Orchestrator {
             : undefined,
         });
         this.events.emit({ type: "orchestrator.message", data: msg });
-        this.events.emit({
-          type: "notification",
-          data: {
-            title: `${cfg.name} · APK Android`,
-            body: ok
-              ? "APK compilado y listo para descargar desde el QR."
-              : "Falló la compilación del APK Android.",
-          },
-        });
+        this.emitNotification(
+          `${cfg.name} · APK Android`,
+          ok
+            ? "APK compilado y listo para descargar desde el QR."
+            : "Falló la compilación del APK Android.",
+          { kind: "system" },
+        );
       })
       .finally(() => {
         this.androidBuildRunning = false;
@@ -1880,20 +2357,23 @@ export class Orchestrator {
             .map((t) => `- "${t.title}" [${t.status}]`)
             .join("\n");
 
+    const isDevGoal = goal.domain === "dev" || Boolean(goal.repo);
     const prompt = [
-      `Revisión periódica del objetivo persistente ${goal.id}: "${goal.title}".`,
+      `Revisión periódica del objetivo persistente ${goal.id} [${goal.domain}]: "${goal.title}".`,
       goal.description ? `Descripción: ${goal.description}` : "",
       goal.successCriteria ? `Criterio de éxito: ${goal.successCriteria}` : "",
       goal.repo ? `Repositorio asociado: ${goal.repo}` : "",
       goal.progressNote ? `Último avance registrado: ${goal.progressNote}` : "",
       `Hilos vinculados recientes:\n${historyLine}`,
       "",
-      "Evalúa si hay un siguiente paso concreto que convenga delegar a un hilo (<spawn_thread>), si el objetivo ya se cumplió (<goal_update> con status: completed) o actualiza progressNote brevemente.",
+      isDevGoal
+        ? "Evalúa si hay un siguiente paso concreto que convenga delegar a un hilo (<spawn_thread>), si el objetivo ya se cumplió (<goal_update> con status: completed) o actualiza progressNote brevemente."
+        : "Evalúa este objetivo personal con tu contexto actual (agenda, correos, Inbox, memoria y MCPs). Puedes crear un pendiente concreto (<app_action> task_add), consultar un MCP de lectura, agendar un recordatorio (<schedule>) o actualizar progressNote / marcar completed con <goal_update>.",
     ]
       .filter(Boolean)
       .join("\n");
 
-    await this.enqueueOrchestratorTask({
+    const res = await this.enqueueOrchestratorTask({
       kind: "goal_review",
       trigger,
       surface: "system",
@@ -1901,6 +2381,34 @@ export class Orchestrator {
       goalId: goal.id,
       chainDepth: 0,
     });
+
+    if (trigger === "goal" && res.replyMessage) {
+      const cfg = this.store.getConfig();
+      this.emitNotification(
+        `${cfg.name} · ${goal.title}`,
+        res.replyMessage.text.slice(0, 200),
+        { kind: "goal", threadId: res.thread?.id },
+      );
+    }
+  }
+
+  async handleDueTask(task: PersonalTask): Promise<void> {
+    if (this.store.getConfig().paused) return;
+    const cfg = this.store.getConfig();
+    this.setMood("alert", 3500);
+
+    const text = `Recordatorio de pendiente (${lifeDomainLabel(task.domain)}): **${task.title}**${task.notes ? `\n\n${task.notes}` : ""}`;
+    const msg = this.store.addOrchestratorMessage({
+      role: "bot",
+      text,
+      surface: "system",
+    });
+    this.events.emit({ type: "orchestrator.message", data: msg });
+    this.emitNotification(
+      `${cfg.name} · Pendiente (${lifeDomainLabel(task.domain)})`,
+      task.title,
+      { kind: "task_due" },
+    );
   }
 
   async handleScheduleExecution(schedule: AgentSchedule): Promise<void> {
@@ -1914,9 +2422,19 @@ export class Orchestrator {
       return;
     }
 
+    if (schedule.action === "connector_sync") {
+      await this.connectors?.syncAllEnabled({ trigger: "connector" });
+      return;
+    }
+
+    if (schedule.action === "daily_briefing") {
+      await this.handleDailyBriefing("schedule", schedule.id);
+      return;
+    }
+
     if (this.isOverDailyBudget()) return;
 
-    await this.enqueueOrchestratorTask({
+    const res = await this.enqueueOrchestratorTask({
       kind: "schedule",
       trigger: "schedule",
       surface: "system",
@@ -1925,6 +2443,109 @@ export class Orchestrator {
       goalId: schedule.goalId,
       scheduleId: schedule.id,
       chainDepth: 0,
+    });
+
+    if (res.replyMessage) {
+      const cfg = this.store.getConfig();
+      this.emitNotification(
+        `${cfg.name} · ${schedule.title}`,
+        res.replyMessage.text.slice(0, 200),
+        { kind: "schedule", threadId: res.thread?.id },
+      );
+    }
+  }
+
+  async handleDailyBriefing(
+    trigger: TraceTrigger = "briefing",
+    scheduleId: string | null = null,
+  ): Promise<void> {
+    if (trigger !== "manual" && (this.store.getConfig().paused || this.isOverDailyBudget())) {
+      return;
+    }
+
+    if (this.connectors) {
+      await this.connectors.syncAllEnabled({ trigger: "briefing", silent: true });
+    }
+
+    const prompt = [
+      "Prepara el **Briefing matutino** del usuario en español, directo y escaneable (máximo 15 líneas en Markdown).",
+      "Incluye únicamente las secciones con datos reales de [Contexto actual]:",
+      "1. **Agenda de hoy** (horarios, reuniones clave y alertas de conflictos si hay).",
+      "2. **Correos destacados** (los que requieren respuesta o traen turnos/vencimientos).",
+      "3. **Inbox y pendientes** (vencidos o para hoy, priorizados).",
+      "4. **Objetivos y repos** (solo si hay avances pendientes o PRs con alerta).",
+      "Cierra con 1 sugerencia concreta de foco para empezar el día.",
+    ].join("\n");
+
+    const res = await this.enqueueOrchestratorTask({
+      kind: "briefing",
+      trigger,
+      surface: "system",
+      text: prompt,
+      preamble: "[Briefing diario automático]",
+      scheduleId,
+      chainDepth: 0,
+    });
+
+    if (res.replyMessage) {
+      const cfg = this.store.getConfig();
+      this.emitNotification(
+        `${cfg.name} · Briefing matutino`,
+        res.replyMessage.text.slice(0, 200),
+        { kind: "briefing" },
+      );
+    }
+  }
+
+  async handleCalendarAlert(alert: CalendarAlert): Promise<void> {
+    const cfg = this.store.getConfig();
+    this.setMood("alert", 4000);
+    const msg = this.store.addOrchestratorMessage({
+      role: "bot",
+      text: alert.summary,
+      surface: "system",
+    });
+    this.events.emit({ type: "orchestrator.message", data: msg });
+    this.emitNotification(`${cfg.name} · Agenda`, alert.summary, {
+      kind: "calendar",
+    });
+    this.store.addMemorySignal({
+      kind: "connector_event",
+      summary: `Alerta agenda: ${alert.title}`,
+      detail: alert.summary,
+    });
+  }
+
+  async handleGmailAlert(alert: GmailAlert): Promise<void> {
+    const cfg = this.store.getConfig();
+    this.setMood("alert", 4000);
+    const m = alert.message;
+    const msg = this.store.addOrchestratorMessage({
+      role: "bot",
+      text: `${alert.summary}\n\n> ${m.snippet}`,
+      surface: "system",
+      decisionCard: {
+        threadTitle: "Gmail · Seguimiento rápido",
+        question: "¿Querés que lo agregue a tu Inbox de pendientes?",
+        optionLabel: "Agregar al Inbox",
+        rejectLabel: "Ignorar",
+        detailLines: [`De: ${m.from}`, `Asunto: ${m.subject}`],
+        chosen: false,
+        rejected: false,
+        actionType: "add_task",
+        payload: {
+          title: m.needsReply ? `Responder mail: ${m.subject}` : m.subject,
+          notes: `De: ${m.from}\n${m.snippet}`,
+          domain: "personal",
+          priority: m.needsReply ? "high" : "normal",
+          source: "gmail",
+          sourceRef: `gmail:${m.id}`,
+        },
+      },
+    });
+    this.events.emit({ type: "orchestrator.message", data: msg });
+    this.emitNotification(`${cfg.name} · Gmail`, `${m.from}: ${m.subject}`, {
+      kind: "gmail",
     });
   }
 
@@ -2057,14 +2678,11 @@ export class Orchestrator {
         },
       });
       this.events.emit({ type: "orchestrator.message", data: msg });
-      this.events.emit({
-        type: "notification",
-        data: {
-          title: `${config.name} · PR #${change.snapshot.number} listo`,
-          body: change.summary,
-          threadId: thread.id,
-        },
-      });
+      this.emitNotification(
+        `${config.name} · PR #${change.snapshot.number} listo`,
+        change.summary,
+        { kind: "github", threadId: thread.id },
+      );
       return;
     }
 
@@ -2093,13 +2711,9 @@ export class Orchestrator {
       surface: "system",
     });
     this.events.emit({ type: "orchestrator.message", data: orchMsg });
-    this.events.emit({
-      type: "notification",
-      data: {
-        title: `${config.name} · ${change.target.repo}`,
-        body: change.summary,
-        threadId: thread.id,
-      },
+    this.emitNotification(`${config.name} · ${change.target.repo}`, change.summary, {
+      kind: "github",
+      threadId: thread.id,
     });
 
     const diagnosticPrompt = [
@@ -2122,12 +2736,53 @@ export class Orchestrator {
   // ==================== DECISIONS & TOOL GATEWAY APPROVALS ====================
 
   async handleDecision(messageId: string): Promise<OrchestratorMessage | null> {
-    const updated = this.store.markDecisionChosen(messageId);
+    const updated = this.store.markDecisionResolved(messageId, {
+      chosen: true,
+      rejected: false,
+    });
     if (!updated?.decisionCard) return null;
     this.events.emit({ type: "orchestrator.message.updated", data: updated });
 
     const card = updated.decisionCard;
     if (
+      card.actionType === "approve_action" &&
+      typeof card.payload?.actionId === "string"
+    ) {
+      await this.approvePendingAction(card.payload.actionId);
+    } else if (card.actionType === "add_task" && card.payload) {
+      const sourceRef =
+        typeof card.payload.sourceRef === "string"
+          ? card.payload.sourceRef
+          : null;
+      const existing = sourceRef ? this.store.findTaskBySourceRef(sourceRef) : null;
+      const task =
+        existing ??
+        this.store.createTask({
+          title: String(card.payload.title ?? "Seguimiento"),
+          notes: String(card.payload.notes ?? ""),
+          domain: isLifeDomain(String(card.payload.domain ?? ""))
+            ? (String(card.payload.domain) as LifeDomain)
+            : "personal",
+          priority: isTaskPriority(String(card.payload.priority ?? ""))
+            ? (String(card.payload.priority) as "low" | "normal" | "high")
+            : "normal",
+          source: card.payload.source === "gmail" ? "gmail" : "agent",
+          sourceRef,
+        });
+      this.events.emit({ type: "tasks.updated", data: this.store.listTasks() });
+      const ack = this.store.addOrchestratorMessage({
+        role: "bot",
+        text: `Agregado a tu Inbox: **${task.title}**.`,
+      });
+      this.events.emit({ type: "orchestrator.message", data: ack });
+    } else if (card.actionType === "create_draft" && card.payload && this.connectors) {
+      const res = await this.connectors.executeDraft(card.payload);
+      const ack = this.store.addOrchestratorMessage({
+        role: "bot",
+        text: res.ok ? `Borrador listo en Gmail.\n\n${res.text}` : `No se pudo crear el borrador: ${res.text}`,
+      });
+      this.events.emit({ type: "orchestrator.message", data: ack });
+    } else if (
       card.actionType === "approve_thread" &&
       typeof card.payload?.threadId === "string"
     ) {
@@ -2196,6 +2851,131 @@ export class Orchestrator {
       });
     }
 
+    return updated;
+  }
+
+  async rejectDecision(messageId: string): Promise<OrchestratorMessage | null> {
+    const updated = this.store.markDecisionResolved(messageId, {
+      chosen: true,
+      rejected: true,
+    });
+    if (!updated?.decisionCard) return null;
+    this.events.emit({ type: "orchestrator.message.updated", data: updated });
+
+    const card = updated.decisionCard;
+    if (
+      card.actionType === "approve_action" &&
+      typeof card.payload?.actionId === "string"
+    ) {
+      this.rejectPendingAction(card.payload.actionId);
+    } else if (
+      card.actionType === "approve_thread" &&
+      typeof card.payload?.threadId === "string"
+    ) {
+      this.rejectThread(card.payload.threadId);
+    }
+    return updated;
+  }
+
+  async approvePendingAction(actionId: string): Promise<PendingAction> {
+    const action = this.store.getPendingAction(actionId);
+    if (!action) throw new Error(`Acción pendiente no encontrada: ${actionId}`);
+    if (action.status !== "pending") return action;
+    if (!this.connectors) {
+      throw new Error("Gestor de conectores no disponible.");
+    }
+
+    const trace = this.store.createTrace({
+      kind: "approval",
+      trigger: "user",
+      surface: "desktop",
+      summary: `Aprobado: ${action.title}`,
+    });
+    this.events.emit({ type: "trace.updated", data: trace });
+
+    this.setMood("spawning");
+    const startedAt = Date.now();
+    this.store.updatePendingAction(actionId, { status: "approved" });
+    this.events.emit({
+      type: "approvals.updated",
+      data: this.store.listPendingActions(),
+    });
+
+    const res = await this.connectors.executeApprovedAction(action);
+    const updated = this.store.updatePendingAction(actionId, {
+      status: res.ok ? "executed" : "error",
+      resultText: res.text,
+    })!;
+    this.events.emit({
+      type: "approvals.updated",
+      data: this.store.listPendingActions(),
+    });
+
+    const msg = this.store.addOrchestratorMessage({
+      role: "bot",
+      text: res.ok
+        ? `Confirmado: ejecuté **${action.title}**.\n\n${res.text}`
+        : `No se pudo completar **${action.title}**: ${res.text}`,
+    });
+    this.events.emit({ type: "orchestrator.message", data: msg });
+
+    this.store.addMemorySignal({
+      kind: "approval",
+      summary: `Usuario aprobó "${action.title}" (${res.ok ? "ok" : "error"})`,
+      detail: action.summary.slice(0, 220),
+    });
+    this.memory?.appendLine(
+      "feedback.md",
+      `- [${new Date().toISOString().slice(0, 16)}] APROBADO: ${action.title} — ${action.summary} (${res.ok ? "ok" : "error"})`,
+    );
+    if (this.memory) {
+      this.events.emit({ type: "memory.updated", data: this.memory.listFiles() });
+    }
+
+    const doneTrace = this.store.finishTrace(trace.id, {
+      status: res.ok ? "ok" : "error",
+      durationMs: Date.now() - startedAt,
+      summary: `${action.title}: ${res.ok ? "ok" : "error"}`,
+      error: res.ok ? null : res.text.slice(0, 300),
+    });
+    if (doneTrace) this.events.emit({ type: "trace.updated", data: doneTrace });
+
+    this.setMood(res.ok ? "success" : "alert", 2800);
+    this.emitRuntimeState();
+    return updated;
+  }
+
+  rejectPendingAction(actionId: string): PendingAction {
+    const action = this.store.getPendingAction(actionId);
+    if (!action) throw new Error(`Acción pendiente no encontrada: ${actionId}`);
+    const updated = this.store.updatePendingAction(actionId, {
+      status: "rejected",
+      resultText: "Cancelado por el usuario.",
+    })!;
+    this.events.emit({
+      type: "approvals.updated",
+      data: this.store.listPendingActions(),
+    });
+
+    const msg = this.store.addOrchestratorMessage({
+      role: "bot",
+      text: `Cancelado: no se ejecutó **${action.title}**.`,
+    });
+    this.events.emit({ type: "orchestrator.message", data: msg });
+
+    this.store.addMemorySignal({
+      kind: "rejection",
+      summary: `Usuario rechazó "${action.title}"`,
+      detail: action.summary.slice(0, 220),
+    });
+    this.memory?.appendLine(
+      "feedback.md",
+      `- [${new Date().toISOString().slice(0, 16)}] RECHAZADO: ${action.title} — ${action.summary}`,
+    );
+    if (this.memory) {
+      this.events.emit({ type: "memory.updated", data: this.memory.listFiles() });
+    }
+    this.emitRuntimeState();
     return updated;
   }
 
@@ -2388,14 +3168,11 @@ export class Orchestrator {
       },
     });
     this.events.emit({ type: "orchestrator.message", data: msg });
-    this.events.emit({
-      type: "notification",
-      data: {
-        title: `${config.name} · ${target.repo}`,
-        body: `Fallo detectado en PR #${prNum}. Diagnóstico listo en Hilos.`,
-        threadId: thread.id,
-      },
-    });
+    this.emitNotification(
+      `${config.name} · ${target.repo}`,
+      `Fallo detectado en PR #${prNum}. Diagnóstico listo en Hilos.`,
+      { kind: "github", threadId: thread.id },
+    );
 
     this.store.addThreadChat(thread.id, {
       role: "assistant",
@@ -2542,14 +3319,13 @@ export class Orchestrator {
         },
       );
 
-      this.events.emit({
-        type: "thread.stream",
-        data: { threadId, text: "", done: true },
-      });
-
       if (this.store.isClosed()) return;
 
       if (result.cancelled) {
+        this.events.emit({
+          type: "thread.stream",
+          data: { threadId, text: "", done: true },
+        });
         const doneTrace = this.store.finishTrace(trace.id, {
           status: "cancelled",
           durationMs: result.durationMs,
@@ -2570,7 +3346,12 @@ export class Orchestrator {
         status: ok ? "done" : "error",
         durationMs: thread.durationMs + result.durationMs,
       })!;
+      // Emit thread.updated BEFORE clearing thread.stream for a seamless handoff
       this.events.emit({ type: "thread.updated", data: finished });
+      this.events.emit({
+        type: "thread.stream",
+        data: { threadId, text: "", done: true },
+      });
 
       const doneTrace = this.store.finishTrace(trace.id, {
         status: ok ? "ok" : "error",
@@ -2622,16 +3403,16 @@ export class Orchestrator {
     } catch (err) {
       if (this.store.isClosed()) return;
       const errText = err instanceof Error ? err.message : String(err);
-      this.events.emit({
-        type: "thread.stream",
-        data: { threadId, text: "", done: true },
-      });
       this.store.addThreadChat(threadId, {
         role: "assistant",
         text: `Error al ejecutar el hilo: ${errText}`,
       });
       const errored = this.store.updateThread(threadId, { status: "error" });
       if (errored) this.events.emit({ type: "thread.updated", data: errored });
+      this.events.emit({
+        type: "thread.stream",
+        data: { threadId, text: "", done: true },
+      });
       const doneTrace = this.store.finishTrace(trace.id, {
         status: "error",
         error: errText,

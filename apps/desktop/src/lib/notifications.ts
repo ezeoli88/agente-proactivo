@@ -7,8 +7,9 @@ import { notifyAndroid } from "./androidBridge";
 export async function sendDesktopNotification(
   title: string,
   body: string,
+  id?: number,
 ): Promise<void> {
-  if (notifyAndroid(title, body)) {
+  if (notifyAndroid(title, body, id)) {
     return;
   }
 

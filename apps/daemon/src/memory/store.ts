@@ -23,6 +23,18 @@ const MEMORY_SPECS: readonly MemoryFileSpec[] = [
     seed: "# Reglas del agente\n\n<!-- Anota aquí reglas operativas que el agente debe respetar siempre. -->\n",
   },
   {
+    name: "personal.md",
+    title: "Vida personal y personas",
+    description: "Personas clave, cumpleaños, médicos, trámites y datos personales recurrentes.",
+    seed: "# Vida personal\n\n<!-- Personas importantes, fechas clave, médicos, trámites y contexto personal útil. -->\n",
+  },
+  {
+    name: "routines.md",
+    title: "Hábitos y briefings",
+    description: "Horarios, rutinas diarias, preferencias de briefing, agenda y correos.",
+    seed: "# Hábitos y briefings\n\n<!-- Ej.: briefing matutino a las 08:30, priorizar mails de clientes/salud, bloques de foco a la mañana. -->\n",
+  },
+  {
     name: "projects.md",
     title: "Proyectos",
     description: "Conocimiento vivo de repositorios, arquitectura y fallos recurrentes.",
@@ -100,10 +112,17 @@ export class MemoryStore {
 
   /**
    * Builds a compact prompt context snippet from non-empty durable memory files
-   * (`AGENTS.md`, `preferences.md`, `projects.md`) for the orchestrator.
+   * (`AGENTS.md`, `preferences.md`, `personal.md`, `routines.md`, `projects.md`)
+   * for the orchestrator.
    */
-  buildPromptContext(maxChars = 3000): string {
-    const targets: MemoryFileName[] = ["AGENTS.md", "preferences.md", "projects.md"];
+  buildPromptContext(maxChars = 4500): string {
+    const targets: MemoryFileName[] = [
+      "AGENTS.md",
+      "preferences.md",
+      "personal.md",
+      "routines.md",
+      "projects.md",
+    ];
     const sections: string[] = [];
     let used = 0;
 

@@ -1,16 +1,21 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  createEmptyPersonalContext,
   createFallbackCatalogMap,
   type AgentGoal,
   type AgentSchedule,
   type AgentThread,
   type BotConfig,
   type BotMood,
+  type ConnectorState,
   type DaemonEvent,
   type DaemonSnapshot,
+  type McpServerState,
   type MemoryFile,
   type ModelCatalogMap,
   type OrchestratorMessage,
+  type PersonalContextSnapshot,
+  type PersonalTask,
   type RemoteAccessInfo,
   type RunTrace,
   type RuntimeState,
@@ -19,13 +24,16 @@ import {
 import { OrchestratorPane } from "./components/OrchestratorPane";
 import { SettingsModal } from "./components/SettingsModal";
 import { ThreadsRail } from "./components/ThreadsRail";
-import { isAndroidApp } from "./lib/androidBridge";
+import { isAndroidApp, setAndroidTheme } from "./lib/androidBridge";
 import { connectDaemonStream, daemonApi } from "./lib/api";
 import { sendDesktopNotification } from "./lib/notifications";
+
+const STORAGE_THEME_KEY = "agente_proactivo_theme";
 
 const FALLBACK_CONFIG: BotConfig = {
   name: "Koda",
   finish: "obsidiana",
+  theme: "dark",
   paused: false,
   provider: "claude",
   model: "opus",
@@ -81,8 +89,13 @@ export function App() {
   const [runtime, setRuntime] = useState<RuntimeState>(FALLBACK_RUNTIME);
   const [watched, setWatched] = useState<WatchedTarget[]>([]);
   const [goals, setGoals] = useState<AgentGoal[]>([]);
+  const [tasks, setTasks] = useState<PersonalTask[]>([]);
   const [schedules, setSchedules] = useState<AgentSchedule[]>([]);
   const [memory, setMemory] = useState<MemoryFile[]>([]);
+  const [connectors, setConnectors] = useState<ConnectorState[]>([]);
+  const [mcpServers, setMcpServers] = useState<McpServerState[]>([]);
+  const [personalContext, setPersonalContext] =
+    useState<PersonalContextSnapshot>(() => createEmptyPersonalContext());
   const [traces, setTraces] = useState<RunTrace[]>([]);
   const [messages, setMessages] = useState<OrchestratorMessage[]>([]);
   const [threads, setThreads] = useState<AgentThread[]>([]);
@@ -103,6 +116,44 @@ export function App() {
   );
   const [openThreadId, setOpenThreadId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [resolvedDark, setResolvedDark] = useState(() => {
+    if (typeof document !== "undefined" && document.documentElement.dataset.theme) {
+      return document.documentElement.dataset.theme === "dark";
+    }
+    return true;
+  });
+
+  useEffect(() => {
+    const mode = config.theme ?? "dark";
+    const mq =
+      typeof window !== "undefined" && window.matchMedia
+        ? window.matchMedia("(prefers-color-scheme: dark)")
+        : null;
+
+    const applyTheme = () => {
+      const dark = mode === "system" ? (mq ? mq.matches : true) : mode === "dark";
+      setResolvedDark(dark);
+      if (typeof document !== "undefined") {
+        document.documentElement.dataset.theme = dark ? "dark" : "light";
+        const meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute("content", dark ? "#111113" : "#ffffff");
+      }
+      if (typeof localStorage !== "undefined") {
+        try {
+          localStorage.setItem(STORAGE_THEME_KEY, mode);
+        } catch {
+          // ignore storage quota
+        }
+      }
+      setAndroidTheme(dark);
+    };
+
+    applyTheme();
+    if (mode === "system" && mq) {
+      mq.addEventListener("change", applyTheme);
+      return () => mq.removeEventListener("change", applyTheme);
+    }
+  }, [config.theme]);
 
   useEffect(() => {
     const onResize = () => {
@@ -121,8 +172,12 @@ export function App() {
     if (snap.runtime) setRuntime(snap.runtime);
     setWatched(snap.watched);
     setGoals(snap.goals ?? []);
+    setTasks(snap.tasks ?? []);
     setSchedules(snap.schedules ?? []);
     setMemory(snap.memory ?? []);
+    setConnectors(snap.connectors ?? []);
+    setMcpServers(snap.mcpServers ?? []);
+    setPersonalContext(snap.personalContext ?? createEmptyPersonalContext());
     setTraces(snap.traces ?? []);
     setMessages(snap.messages);
     setThreads(snap.threads);
@@ -155,11 +210,25 @@ export function App() {
         case "goals.updated":
           setGoals(ev.data);
           break;
+        case "tasks.updated":
+          setTasks(ev.data);
+          break;
         case "schedules.updated":
           setSchedules(ev.data);
           break;
         case "memory.updated":
           setMemory(ev.data);
+          break;
+        case "connectors.updated":
+          setConnectors(ev.data);
+          break;
+        case "mcp.updated":
+          setMcpServers(ev.data);
+          break;
+        case "personalContext.updated":
+          setPersonalContext(ev.data);
+          break;
+        case "approvals.updated":
           break;
         case "trace.updated":
           setTraces((prev) => {
@@ -173,6 +242,11 @@ export function App() {
         case "orchestrator.message":
           if (ev.data.role === "bot") {
             setOrchestratorStream("");
+            setRuntime((prev) =>
+              prev.orchestratorBusy && prev.orchestratorQueueLength === 0
+                ? { ...prev, orchestratorBusy: false }
+                : prev,
+            );
           }
           setMessages((prev) =>
             prev.some((m) => m.id === ev.data.id) ? prev : [...prev, ev.data],
@@ -194,6 +268,14 @@ export function App() {
           );
           break;
         case "thread.updated":
+          if (ev.data.status !== "running") {
+            setThreadStreams((prev) => {
+              if (!(ev.data.id in prev)) return prev;
+              const next = { ...prev };
+              delete next[ev.data.id];
+              return next;
+            });
+          }
           setThreads((prev) => {
             const exists = prev.some((t) => t.id === ev.data.id);
             return exists
@@ -212,7 +294,7 @@ export function App() {
           });
           break;
         case "notification":
-          void sendDesktopNotification(ev.data.title, ev.data.body);
+          void sendDesktopNotification(ev.data.title, ev.data.body, ev.data.id);
           break;
       }
     },
@@ -267,6 +349,7 @@ export function App() {
         <OrchestratorPane
           config={config}
           mood={mood}
+          resolvedDark={resolvedDark}
           connected={connected}
           models={models}
           runtime={runtime}
@@ -274,6 +357,9 @@ export function App() {
           messages={messages}
           threads={threads}
           onRename={(name) => void updateConfig({ name })}
+          onToggleTheme={() =>
+            void updateConfig({ theme: resolvedDark ? "light" : "dark" })
+          }
           onKillSwitch={() => void daemonApi.killSwitch()}
           onResumeRuntime={() => void daemonApi.resumeRuntime()}
           onCancelQueuedMessage={(id) =>
@@ -293,6 +379,9 @@ export function App() {
           onTriggerDecision={(messageId) =>
             void daemonApi.triggerDecision(messageId)
           }
+          onRejectDecision={(messageId) =>
+            void daemonApi.rejectDecision(messageId)
+          }
         />
       )}
 
@@ -302,8 +391,12 @@ export function App() {
           threadStreams={threadStreams}
           watched={watched}
           goals={goals}
+          tasks={tasks}
           schedules={schedules}
           memory={memory}
+          connectors={connectors}
+          mcpServers={mcpServers}
+          personalContext={personalContext}
           traces={traces}
           runtime={runtime}
           availableClis={availableClis}
@@ -350,6 +443,49 @@ export function App() {
           }}
           onRunGoal={async (id) => {
             await daemonApi.runGoal(id);
+          }}
+          onCreateTask={async (input) => {
+            await daemonApi.createTask(input);
+          }}
+          onUpdateTask={async (id, patch) => {
+            await daemonApi.updateTask(id, patch);
+          }}
+          onDeleteTask={async (id) => {
+            await daemonApi.deleteTask(id);
+          }}
+          onUpdateConnector={async (id, patch) => {
+            await daemonApi.updateConnector(id, patch);
+          }}
+          onSyncConnector={async (id) => {
+            await daemonApi.syncConnector(id);
+          }}
+          onSyncAllConnectors={async () => {
+            await daemonApi.syncAllConnectors();
+          }}
+          onRunBriefingNow={async () => {
+            await daemonApi.runBriefingNow();
+          }}
+          onCreateMcpServer={async (input) => {
+            await daemonApi.createMcpServer(input);
+          }}
+          onUpdateMcpServer={async (id, patch) => {
+            await daemonApi.updateMcpServer(id, patch);
+          }}
+          onDeleteMcpServer={async (id) => {
+            await daemonApi.deleteMcpServer(id);
+          }}
+          onRefreshMcpServer={async (id) => {
+            await daemonApi.refreshMcpServer(id);
+          }}
+          onDiscoverMcpServers={async () => {
+            const res = await daemonApi.discoverMcpServers();
+            return res.discovered;
+          }}
+          onImportMcpServer={async (entry) => {
+            await daemonApi.importMcpServer(entry);
+          }}
+          onAskPrompt={(prompt) => {
+            void daemonApi.sendOrchestratorMessage(prompt);
           }}
           onCreateSchedule={async (input) => {
             await daemonApi.createSchedule(input);

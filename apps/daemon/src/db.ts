@@ -1,21 +1,48 @@
 import { Database } from "bun:sqlite";
 import { randomBytes, randomUUID } from "node:crypto";
 import {
+  createEmptyPersonalContext,
   findModelOption,
+  isConnectorId,
+  isConnectorTransport,
+  isLifeDomain,
+  isMcpTransport,
   isProviderId,
+  isTaskPriority,
+  isTaskSource,
+  isTaskStatus,
   normalizeEffortForModel,
   type AgentGoal,
+  type AgentNotification,
   type AgentSchedule,
   type AgentThread,
   type BotConfig,
+  type CalendarConflict,
+  type CalendarEventSummary,
+  type ConnectorConfig,
+  type ConnectorHealth,
+  type ConnectorId,
+  type ConnectorState,
+  type ConnectorTransport,
   type DecisionCard,
   type EffortLevel,
+  type GmailMessageSummary,
   type GoalStatus,
+  type LifeDomain,
+  type McpServerState,
+  type McpToolInfo,
+  type McpTransport,
   type MemorySignal,
   type MobileInstallCard,
   type ModelCatalogMap,
+  type NotificationKind,
   type OrchestratorActionResult,
   type OrchestratorMessage,
+  type PendingAction,
+  type PendingActionKind,
+  type PendingActionStatus,
+  type PersonalContextSnapshot,
+  type PersonalTask,
   type ProviderId,
   type RunTrace,
   type ScheduleAction,
@@ -23,6 +50,10 @@ import {
   type ScheduleOrigin,
   type SphereFinish,
   type SurfaceId,
+  type TaskPriority,
+  type TaskSource,
+  type TaskStatus,
+  type ThemeMode,
   type ThreadChatEntry,
   type ThreadStatus,
   type ThreadStep,
@@ -59,6 +90,7 @@ export class Store {
         id INTEGER PRIMARY KEY CHECK (id = 1),
         name TEXT NOT NULL,
         finish TEXT NOT NULL,
+        theme TEXT NOT NULL DEFAULT 'dark',
         paused INTEGER NOT NULL DEFAULT 0,
         provider TEXT NOT NULL,
         model TEXT NOT NULL,
@@ -147,6 +179,7 @@ export class Store {
         title TEXT NOT NULL,
         description TEXT NOT NULL DEFAULT '',
         success_criteria TEXT NOT NULL DEFAULT '',
+        domain TEXT NOT NULL DEFAULT 'personal',
         repo TEXT,
         status TEXT NOT NULL DEFAULT 'active',
         progress_note TEXT NOT NULL DEFAULT '',
@@ -155,6 +188,80 @@ export class Store {
         next_check_at TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS personal_tasks (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        notes TEXT NOT NULL DEFAULT '',
+        domain TEXT NOT NULL DEFAULT 'personal',
+        priority TEXT NOT NULL DEFAULT 'normal',
+        status TEXT NOT NULL DEFAULT 'open',
+        due_at TEXT,
+        reminded_at TEXT,
+        source TEXT NOT NULL DEFAULT 'user',
+        source_ref TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        completed_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS notifications (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'system',
+        thread_id TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS connectors (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        transport TEXT NOT NULL DEFAULT 'claude_mcp',
+        status TEXT NOT NULL DEFAULT 'disabled',
+        sync_interval_ms INTEGER NOT NULL DEFAULT 1800000,
+        last_sync_at TEXT,
+        last_error TEXT,
+        summary TEXT NOT NULL DEFAULT 'sin sincronizar',
+        config_json TEXT NOT NULL DEFAULT '{}'
+      );
+
+      CREATE TABLE IF NOT EXISTS mcp_servers (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        transport TEXT NOT NULL DEFAULT 'http',
+        url TEXT,
+        command TEXT,
+        args_json TEXT NOT NULL DEFAULT '[]',
+        headers_json TEXT NOT NULL DEFAULT '{}',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        auto_approve_read_only INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'disabled',
+        tools_json TEXT NOT NULL DEFAULT '[]',
+        last_sync_at TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS connector_snapshots (
+        key TEXT PRIMARY KEY,
+        payload_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS pending_actions (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        status TEXT NOT NULL DEFAULT 'pending',
+        result_text TEXT,
+        created_at TEXT NOT NULL,
+        resolved_at TEXT
       );
 
       CREATE TABLE IF NOT EXISTS schedules (
@@ -221,6 +328,11 @@ export class Store {
   private ensureIncrementalColumns(): void {
     const cfgCols = this.getTableColumns("bot_config");
     let addedThreadCols = false;
+    if (!cfgCols.has("theme")) {
+      this.db.exec(
+        "ALTER TABLE bot_config ADD COLUMN theme TEXT NOT NULL DEFAULT 'dark';",
+      );
+    }
     if (!cfgCols.has("thread_use_main_model")) {
       this.db.exec(
         "ALTER TABLE bot_config ADD COLUMN thread_use_main_model INTEGER NOT NULL DEFAULT 1;",
@@ -305,6 +417,21 @@ export class Store {
         "ALTER TABLE orchestrator_messages ADD COLUMN mobile_card_json TEXT;",
       );
     }
+
+    const goalCols = this.getTableColumns("goals");
+    if (!goalCols.has("domain")) {
+      this.db.exec(
+        "ALTER TABLE goals ADD COLUMN domain TEXT NOT NULL DEFAULT 'personal';",
+      );
+      this.db
+        .query("UPDATE goals SET domain = 'dev' WHERE repo IS NOT NULL AND TRIM(repo) <> ''")
+        .run();
+    }
+
+    const taskCols = this.getTableColumns("personal_tasks");
+    if (!taskCols.has("reminded_at")) {
+      this.db.exec("ALTER TABLE personal_tasks ADD COLUMN reminded_at TEXT;");
+    }
   }
 
   private ensureDefaults(): void {
@@ -315,11 +442,11 @@ export class Store {
       this.db
         .query(
           `INSERT INTO bot_config
-           (id, name, finish, paused, provider, model, effort,
+           (id, name, finish, theme, paused, provider, model, effort,
             thread_use_main_model, thread_provider, thread_model, thread_effort,
             poll_interval_ms, max_concurrent_threads, daily_budget_usd,
             tailscale_enabled, remote_token)
-           VALUES (1, ?, ?, 0, ?, ?, ?, 1, ?, ?, ?, 120000, 3, 0, 0, ?)`,
+           VALUES (1, ?, ?, 'dark', 0, ?, ?, ?, 1, ?, ?, ?, 120000, 3, 0, 0, ?)`,
         )
         .run(
           "Koda",
@@ -398,6 +525,69 @@ export class Store {
         "DELETE FROM orchestrator_messages WHERE role = 'bot' AND text LIKE 'Hola. Soy **Koda**, tu orquestador local de repositorios.%'",
       )
       .run();
+
+    this.ensureDefaultConnectors();
+  }
+
+  private ensureDefaultConnectors(): void {
+    const defaultTransport: ConnectorTransport = Bun.which("claude")
+      ? "claude_mcp"
+      : Bun.which("agy")
+        ? "agy_plugin"
+        : "claude_mcp";
+
+    const seeds: Array<{
+      id: ConnectorId;
+      name: string;
+      description: string;
+      transport: ConnectorTransport;
+      syncIntervalMs: number;
+      config: ConnectorConfig;
+    }> = [
+      {
+        id: "gcalendar",
+        name: "Google Calendar",
+        description:
+          "Agenda de hoy y próximos 7 días, alertas de reuniones próximas y conflictos horarios.",
+        transport: defaultTransport,
+        syncIntervalMs: 1_800_000,
+        config: { lookaheadDays: 7, icsUrl: null, mcpServerId: null },
+      },
+      {
+        id: "gmail",
+        name: "Gmail",
+        description:
+          "Correos sin leer/importantes, detección de turnos/vencimientos y borradores seguros.",
+        transport: defaultTransport,
+        syncIntervalMs: 1_800_000,
+        config: {
+          gmailQuery: "is:unread newer_than:3d -category:promotions -category:social",
+          mcpServerId: null,
+        },
+      },
+    ];
+
+    for (const seed of seeds) {
+      const exists = this.db
+        .query("SELECT id FROM connectors WHERE id = ?")
+        .get(seed.id);
+      if (!exists) {
+        this.db
+          .query(
+            `INSERT INTO connectors
+             (id, name, description, enabled, transport, status, sync_interval_ms, last_sync_at, last_error, summary, config_json)
+             VALUES (?, ?, ?, 1, ?, 'ok', ?, NULL, NULL, 'listo para sincronizar', ?)`,
+          )
+          .run(
+            seed.id,
+            seed.name,
+            seed.description,
+            seed.transport,
+            seed.syncIntervalMs,
+            JSON.stringify(seed.config),
+          );
+      }
+    }
   }
 
   /**
@@ -444,9 +634,16 @@ export class Store {
       .query("SELECT * FROM bot_config WHERE id = 1")
       .get() as Record<string, unknown>;
 
+    const rawTheme = String(row.theme ?? "dark");
+    const theme: ThemeMode =
+      rawTheme === "light" || rawTheme === "dark" || rawTheme === "system"
+        ? rawTheme
+        : "dark";
+
     return {
       name: String(row.name),
       finish: String(row.finish) as SphereFinish,
+      theme,
       paused: Boolean(row.paused),
       provider: String(row.provider) as ProviderId,
       model: String(row.model),
@@ -482,7 +679,7 @@ export class Store {
     this.db
       .query(
         `UPDATE bot_config
-         SET name = ?, finish = ?, paused = ?, provider = ?, model = ?, effort = ?,
+         SET name = ?, finish = ?, theme = ?, paused = ?, provider = ?, model = ?, effort = ?,
              thread_use_main_model = ?, thread_provider = ?, thread_model = ?, thread_effort = ?,
              poll_interval_ms = ?, max_concurrent_threads = ?, daily_budget_usd = ?,
              tailscale_enabled = ?, remote_token = ?
@@ -491,6 +688,7 @@ export class Store {
       .run(
         next.name,
         next.finish,
+        next.theme,
         next.paused ? 1 : 0,
         next.provider,
         next.model,
@@ -813,11 +1011,22 @@ export class Store {
   }
 
   markDecisionChosen(messageId: string): OrchestratorMessage | null {
+    return this.markDecisionResolved(messageId, { chosen: true });
+  }
+
+  markDecisionResolved(
+    messageId: string,
+    state: { chosen?: boolean; rejected?: boolean },
+  ): OrchestratorMessage | null {
     const msg = this.listOrchestratorMessages(500).find(
       (m) => m.id === messageId,
     );
     if (!msg?.decisionCard) return null;
-    const updatedCard: DecisionCard = { ...msg.decisionCard, chosen: true };
+    const updatedCard: DecisionCard = {
+      ...msg.decisionCard,
+      chosen: state.chosen ?? msg.decisionCard.chosen,
+      rejected: state.rejected ?? msg.decisionCard.rejected,
+    };
     this.db
       .query(
         "UPDATE orchestrator_messages SET decision_card_json = ? WHERE id = ?",
@@ -1091,12 +1300,20 @@ export class Store {
   // ==================== GOALS ====================
 
   private mapGoal(r: Record<string, unknown>): AgentGoal {
+    const rawDomain = String(r.domain ?? "");
+    const repo = r.repo ? String(r.repo) : null;
+    const domain: LifeDomain = isLifeDomain(rawDomain)
+      ? rawDomain
+      : repo
+        ? "dev"
+        : "personal";
     return {
       id: String(r.id),
       title: String(r.title),
       description: String(r.description ?? ""),
       successCriteria: String(r.success_criteria ?? ""),
-      repo: r.repo ? String(r.repo) : null,
+      domain,
+      repo,
       status: String(r.status) as GoalStatus,
       progressNote: String(r.progress_note ?? ""),
       cadenceMinutes: Number(r.cadence_minutes ?? 0),
@@ -1129,6 +1346,7 @@ export class Store {
     title: string;
     description?: string;
     successCriteria?: string;
+    domain?: LifeDomain;
     repo?: string | null;
     cadenceMinutes?: number;
   }): AgentGoal {
@@ -1139,19 +1357,27 @@ export class Store {
       cadence > 0
         ? new Date(Date.now() + cadence * 60_000).toISOString()
         : null;
+    const repo = input.repo?.trim() || null;
+    const domain: LifeDomain =
+      input.domain && isLifeDomain(input.domain)
+        ? input.domain
+        : repo
+          ? "dev"
+          : "personal";
 
     this.db
       .query(
         `INSERT INTO goals
-         (id, title, description, success_criteria, repo, status, progress_note, cadence_minutes, last_checked_at, next_check_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'active', '', ?, NULL, ?, ?, ?)`,
+         (id, title, description, success_criteria, domain, repo, status, progress_note, cadence_minutes, last_checked_at, next_check_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'active', '', ?, NULL, ?, ?, ?)`,
       )
       .run(
         id,
         input.title.trim(),
         input.description?.trim() ?? "",
         input.successCriteria?.trim() ?? "",
-        input.repo?.trim() || null,
+        domain,
+        repo,
         cadence,
         nextCheckAt,
         now,
@@ -1166,6 +1392,7 @@ export class Store {
       title: string;
       description: string;
       successCriteria: string;
+      domain: LifeDomain;
       repo: string | null;
       status: GoalStatus;
       progressNote: string;
@@ -1194,10 +1421,13 @@ export class Store {
       nextCheckAt = null;
     }
 
+    const domain: LifeDomain =
+      patch.domain && isLifeDomain(patch.domain) ? patch.domain : cur.domain;
+
     this.db
       .query(
         `UPDATE goals
-         SET title = ?, description = ?, success_criteria = ?, repo = ?, status = ?,
+         SET title = ?, description = ?, success_criteria = ?, domain = ?, repo = ?, status = ?,
              progress_note = ?, cadence_minutes = ?, last_checked_at = ?, next_check_at = ?, updated_at = ?
          WHERE id = ?`,
       )
@@ -1207,6 +1437,7 @@ export class Store {
         patch.successCriteria !== undefined
           ? patch.successCriteria
           : cur.successCriteria,
+        domain,
         patch.repo !== undefined ? patch.repo : cur.repo,
         status,
         patch.progressNote !== undefined ? patch.progressNote : cur.progressNote,
@@ -1236,6 +1467,692 @@ export class Store {
       )
       .all(now) as Record<string, unknown>[];
     return rows.map((r) => this.mapGoal(r));
+  }
+
+  // ==================== PERSONAL INBOX TASKS ====================
+
+  private mapTask(r: Record<string, unknown>): PersonalTask {
+    const rawDomain = String(r.domain ?? "personal");
+    const rawPriority = String(r.priority ?? "normal");
+    const rawStatus = String(r.status ?? "open");
+    const rawSource = String(r.source ?? "user");
+    return {
+      id: String(r.id),
+      title: String(r.title),
+      notes: String(r.notes ?? ""),
+      domain: isLifeDomain(rawDomain) ? rawDomain : "personal",
+      priority: isTaskPriority(rawPriority) ? rawPriority : "normal",
+      status: isTaskStatus(rawStatus) ? rawStatus : "open",
+      dueAt: r.due_at ? String(r.due_at) : null,
+      source: isTaskSource(rawSource) ? rawSource : "user",
+      sourceRef: r.source_ref ? String(r.source_ref) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+      completedAt: r.completed_at ? String(r.completed_at) : null,
+    };
+  }
+
+  listTasks(): PersonalTask[] {
+    const rows = this.db
+      .query(
+        `SELECT * FROM personal_tasks
+         ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'snoozed' THEN 1 ELSE 2 END,
+                  CASE WHEN due_at IS NULL THEN 1 ELSE 0 END,
+                  due_at ASC,
+                  CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END,
+                  created_at DESC`,
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapTask(r));
+  }
+
+  getTask(id: string): PersonalTask | null {
+    const row = this.db
+      .query("SELECT * FROM personal_tasks WHERE id = ?")
+      .get(id) as Record<string, unknown> | null;
+    return row ? this.mapTask(row) : null;
+  }
+
+  findTaskBySourceRef(sourceRef: string): PersonalTask | null {
+    const row = this.db
+      .query("SELECT * FROM personal_tasks WHERE source_ref = ? LIMIT 1")
+      .get(sourceRef) as Record<string, unknown> | null;
+    return row ? this.mapTask(row) : null;
+  }
+
+  createTask(input: {
+    title: string;
+    notes?: string;
+    domain?: LifeDomain;
+    priority?: TaskPriority;
+    dueAt?: string | null;
+    source?: TaskSource;
+    sourceRef?: string | null;
+  }): PersonalTask {
+    const id = `tk_${randomUUID().slice(0, 8)}`;
+    const now = nowIso();
+    const domain: LifeDomain =
+      input.domain && isLifeDomain(input.domain) ? input.domain : "personal";
+    const priority: TaskPriority =
+      input.priority && isTaskPriority(input.priority)
+        ? input.priority
+        : "normal";
+    const source: TaskSource =
+      input.source && isTaskSource(input.source) ? input.source : "user";
+
+    this.db
+      .query(
+        `INSERT INTO personal_tasks
+         (id, title, notes, domain, priority, status, due_at, source, source_ref, created_at, updated_at, completed_at)
+         VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, NULL)`,
+      )
+      .run(
+        id,
+        input.title.trim(),
+        input.notes?.trim() ?? "",
+        domain,
+        priority,
+        input.dueAt ?? null,
+        source,
+        input.sourceRef ?? null,
+        now,
+        now,
+      );
+    return this.getTask(id)!;
+  }
+
+  updateTask(
+    id: string,
+    patch: Partial<{
+      title: string;
+      notes: string;
+      domain: LifeDomain;
+      priority: TaskPriority;
+      status: TaskStatus;
+      dueAt: string | null;
+    }>,
+  ): PersonalTask | null {
+    const cur = this.getTask(id);
+    if (!cur) return null;
+
+    const status: TaskStatus =
+      patch.status && isTaskStatus(patch.status) ? patch.status : cur.status;
+    const completedAt =
+      status === "done"
+        ? cur.completedAt ?? nowIso()
+        : patch.status !== undefined
+          ? null
+          : cur.completedAt;
+
+    const nextDue = patch.dueAt !== undefined ? patch.dueAt : cur.dueAt;
+    const resetReminder = patch.dueAt !== undefined && patch.dueAt !== cur.dueAt;
+
+    if (resetReminder) {
+      this.db
+        .query(
+          `UPDATE personal_tasks
+           SET title = ?, notes = ?, domain = ?, priority = ?, status = ?, due_at = ?, reminded_at = NULL, updated_at = ?, completed_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          patch.title?.trim() || cur.title,
+          patch.notes !== undefined ? patch.notes : cur.notes,
+          patch.domain && isLifeDomain(patch.domain) ? patch.domain : cur.domain,
+          patch.priority && isTaskPriority(patch.priority)
+            ? patch.priority
+            : cur.priority,
+          status,
+          nextDue,
+          nowIso(),
+          completedAt,
+          id,
+        );
+    } else {
+      this.db
+        .query(
+          `UPDATE personal_tasks
+           SET title = ?, notes = ?, domain = ?, priority = ?, status = ?, due_at = ?, updated_at = ?, completed_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          patch.title?.trim() || cur.title,
+          patch.notes !== undefined ? patch.notes : cur.notes,
+          patch.domain && isLifeDomain(patch.domain) ? patch.domain : cur.domain,
+          patch.priority && isTaskPriority(patch.priority)
+            ? patch.priority
+            : cur.priority,
+          status,
+          nextDue,
+          nowIso(),
+          completedAt,
+          id,
+        );
+    }
+
+    return this.getTask(id);
+  }
+
+  deleteTask(id: string): boolean {
+    const res = this.db
+      .query("DELETE FROM personal_tasks WHERE id = ?")
+      .run(id);
+    return res.changes > 0;
+  }
+
+  listDueTasksToRemind(now = nowIso()): PersonalTask[] {
+    const rows = this.db
+      .query(
+        `SELECT * FROM personal_tasks
+         WHERE status = 'open'
+           AND due_at IS NOT NULL
+           AND due_at <= ?
+           AND reminded_at IS NULL
+         ORDER BY due_at ASC`,
+      )
+      .all(now) as Record<string, unknown>[];
+    return rows.map((r) => this.mapTask(r));
+  }
+
+  markTaskReminded(id: string, remindedAt = nowIso()): void {
+    this.db
+      .query("UPDATE personal_tasks SET reminded_at = ? WHERE id = ?")
+      .run(remindedAt, id);
+  }
+
+  // ==================== PERSISTED NOTIFICATIONS ====================
+
+  recordNotification(input: {
+    title: string;
+    body: string;
+    kind?: NotificationKind;
+    threadId?: string;
+  }): AgentNotification {
+    const createdAt = nowIso();
+    const kind: NotificationKind = input.kind ?? "system";
+    const info = this.db
+      .query(
+        `INSERT INTO notifications (title, body, kind, thread_id, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.title.trim(),
+        input.body.trim(),
+        kind,
+        input.threadId ?? null,
+        createdAt,
+      );
+    const id = Number(info.lastInsertRowid);
+
+    // Keep the table bounded to the latest 250 notifications
+    this.db
+      .query(
+        "DELETE FROM notifications WHERE id <= (SELECT COALESCE(MAX(id), 0) - 250 FROM notifications)",
+      )
+      .run();
+
+    return {
+      id,
+      title: input.title.trim(),
+      body: input.body.trim(),
+      kind,
+      threadId: input.threadId,
+      createdAt,
+    };
+  }
+
+  getLatestNotificationId(): number {
+    const row = this.db
+      .query("SELECT COALESCE(MAX(id), 0) as max_id FROM notifications")
+      .get() as { max_id: number } | null;
+    return Number(row?.max_id ?? 0);
+  }
+
+  listNotificationsSince(
+    sinceId: number,
+    limit = 40,
+  ): { latestId: number; notifications: AgentNotification[] } {
+    const safeSince = Math.max(0, Math.floor(sinceId));
+    const safeLimit = Math.min(100, Math.max(1, Math.floor(limit)));
+    const rows = this.db
+      .query(
+        `SELECT * FROM notifications
+         WHERE id > ?
+         ORDER BY id ASC
+         LIMIT ?`,
+      )
+      .all(safeSince, safeLimit) as Record<string, unknown>[];
+
+    const notifications: AgentNotification[] = rows.map((r) => ({
+      id: Number(r.id),
+      title: String(r.title),
+      body: String(r.body),
+      kind: String(r.kind ?? "system") as NotificationKind,
+      threadId: r.thread_id ? String(r.thread_id) : undefined,
+      createdAt: String(r.created_at),
+    }));
+
+    return {
+      latestId: this.getLatestNotificationId(),
+      notifications,
+    };
+  }
+
+  // ==================== CONNECTORS ====================
+
+  private mapConnector(r: Record<string, unknown>): ConnectorState {
+    let config: ConnectorConfig = {};
+    try {
+      config = JSON.parse(String(r.config_json ?? "{}")) as ConnectorConfig;
+    } catch {
+      config = {};
+    }
+    const id = String(r.id);
+    const transport = String(r.transport ?? "claude_mcp");
+    return {
+      id: isConnectorId(id) ? id : "gcalendar",
+      name: String(r.name),
+      description: String(r.description ?? ""),
+      enabled: Boolean(r.enabled),
+      transport: isConnectorTransport(transport) ? transport : "claude_mcp",
+      status: String(r.status ?? "disabled") as ConnectorHealth,
+      syncIntervalMs: Math.max(60_000, Number(r.sync_interval_ms ?? 1_800_000)),
+      lastSyncAt: r.last_sync_at ? String(r.last_sync_at) : null,
+      lastError: r.last_error ? String(r.last_error) : null,
+      summary: String(r.summary ?? ""),
+      config,
+    };
+  }
+
+  listConnectors(): ConnectorState[] {
+    const rows = this.db
+      .query("SELECT * FROM connectors ORDER BY id ASC")
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapConnector(r));
+  }
+
+  getConnector(id: ConnectorId): ConnectorState | null {
+    const row = this.db
+      .query("SELECT * FROM connectors WHERE id = ?")
+      .get(id) as Record<string, unknown> | null;
+    return row ? this.mapConnector(row) : null;
+  }
+
+  updateConnector(
+    id: ConnectorId,
+    patch: Partial<{
+      enabled: boolean;
+      transport: ConnectorTransport;
+      status: ConnectorHealth;
+      syncIntervalMs: number;
+      lastSyncAt: string | null;
+      lastError: string | null;
+      summary: string;
+      config: Partial<ConnectorConfig>;
+    }>,
+  ): ConnectorState | null {
+    const cur = this.getConnector(id);
+    if (!cur) return null;
+
+    const enabled = patch.enabled !== undefined ? patch.enabled : cur.enabled;
+    const transport: ConnectorTransport =
+      patch.transport && isConnectorTransport(patch.transport)
+        ? patch.transport
+        : cur.transport;
+    const status: ConnectorHealth =
+      patch.status !== undefined
+        ? patch.status
+        : !enabled
+          ? "disabled"
+          : cur.status === "disabled"
+            ? "ok"
+            : cur.status;
+    const syncIntervalMs =
+      patch.syncIntervalMs !== undefined
+        ? Math.max(60_000, Math.round(patch.syncIntervalMs))
+        : cur.syncIntervalMs;
+    const nextConfig: ConnectorConfig = patch.config
+      ? { ...cur.config, ...patch.config }
+      : cur.config;
+
+    this.db
+      .query(
+        `UPDATE connectors
+         SET enabled = ?, transport = ?, status = ?, sync_interval_ms = ?,
+             last_sync_at = ?, last_error = ?, summary = ?, config_json = ?
+         WHERE id = ?`,
+      )
+      .run(
+        enabled ? 1 : 0,
+        transport,
+        status,
+        syncIntervalMs,
+        patch.lastSyncAt !== undefined ? patch.lastSyncAt : cur.lastSyncAt,
+        patch.lastError !== undefined ? patch.lastError : cur.lastError,
+        patch.summary !== undefined ? patch.summary : cur.summary,
+        JSON.stringify(nextConfig),
+        id,
+      );
+    return this.getConnector(id);
+  }
+
+  // ==================== MCP BRIDGE SERVERS ====================
+
+  private mapMcpServer(r: Record<string, unknown>): McpServerState {
+    let args: string[] = [];
+    let headers: Record<string, string> = {};
+    let tools: McpToolInfo[] = [];
+    try {
+      const parsedArgs = JSON.parse(String(r.args_json ?? "[]")) as unknown;
+      if (Array.isArray(parsedArgs)) args = parsedArgs.map(String);
+    } catch {
+      args = [];
+    }
+    try {
+      const parsedHeaders = JSON.parse(String(r.headers_json ?? "{}")) as unknown;
+      if (parsedHeaders && typeof parsedHeaders === "object") {
+        headers = parsedHeaders as Record<string, string>;
+      }
+    } catch {
+      headers = {};
+    }
+    try {
+      const parsedTools = JSON.parse(String(r.tools_json ?? "[]")) as unknown;
+      if (Array.isArray(parsedTools)) tools = parsedTools as McpToolInfo[];
+    } catch {
+      tools = [];
+    }
+
+    const rawTransport = String(r.transport ?? "http");
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      transport: isMcpTransport(rawTransport) ? rawTransport : "http",
+      url: r.url ? String(r.url) : null,
+      command: r.command ? String(r.command) : null,
+      args,
+      headers,
+      enabled: Boolean(r.enabled),
+      autoApproveReadOnly: Boolean(r.auto_approve_read_only),
+      status: String(r.status ?? "disabled") as ConnectorHealth,
+      tools,
+      lastSyncAt: r.last_sync_at ? String(r.last_sync_at) : null,
+      lastError: r.last_error ? String(r.last_error) : null,
+      createdAt: String(r.created_at),
+    };
+  }
+
+  listMcpServers(): McpServerState[] {
+    const rows = this.db
+      .query("SELECT * FROM mcp_servers ORDER BY created_at DESC")
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapMcpServer(r));
+  }
+
+  getMcpServer(id: string): McpServerState | null {
+    const row = this.db
+      .query("SELECT * FROM mcp_servers WHERE id = ?")
+      .get(id) as Record<string, unknown> | null;
+    return row ? this.mapMcpServer(row) : null;
+  }
+
+  findMcpServerByName(name: string): McpServerState | null {
+    const lower = name.trim().toLowerCase();
+    return (
+      this.listMcpServers().find((s) => s.name.toLowerCase() === lower) ?? null
+    );
+  }
+
+  createMcpServer(input: {
+    name: string;
+    transport: McpTransport;
+    url?: string | null;
+    command?: string | null;
+    args?: string[];
+    headers?: Record<string, string>;
+    enabled?: boolean;
+    autoApproveReadOnly?: boolean;
+  }): McpServerState {
+    const id = `mcp_${randomUUID().slice(0, 8)}`;
+    const now = nowIso();
+    const enabled = input.enabled !== false;
+    this.db
+      .query(
+        `INSERT INTO mcp_servers
+         (id, name, transport, url, command, args_json, headers_json, enabled, auto_approve_read_only, status, tools_json, last_sync_at, last_error, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', NULL, NULL, ?)`,
+      )
+      .run(
+        id,
+        input.name.trim(),
+        input.transport,
+        input.url?.trim() || null,
+        input.command?.trim() || null,
+        JSON.stringify(input.args ?? []),
+        JSON.stringify(input.headers ?? {}),
+        enabled ? 1 : 0,
+        input.autoApproveReadOnly !== false ? 1 : 0,
+        enabled ? "ok" : "disabled",
+        now,
+      );
+    return this.getMcpServer(id)!;
+  }
+
+  updateMcpServer(
+    id: string,
+    patch: Partial<{
+      name: string;
+      transport: McpTransport;
+      url: string | null;
+      command: string | null;
+      args: string[];
+      headers: Record<string, string>;
+      enabled: boolean;
+      autoApproveReadOnly: boolean;
+      status: ConnectorHealth;
+      tools: McpToolInfo[];
+      lastSyncAt: string | null;
+      lastError: string | null;
+    }>,
+  ): McpServerState | null {
+    const cur = this.getMcpServer(id);
+    if (!cur) return null;
+
+    const enabled = patch.enabled !== undefined ? patch.enabled : cur.enabled;
+    const status: ConnectorHealth =
+      patch.status !== undefined
+        ? patch.status
+        : !enabled
+          ? "disabled"
+          : cur.status === "disabled"
+            ? "ok"
+            : cur.status;
+
+    this.db
+      .query(
+        `UPDATE mcp_servers
+         SET name = ?, transport = ?, url = ?, command = ?, args_json = ?, headers_json = ?,
+             enabled = ?, auto_approve_read_only = ?, status = ?, tools_json = ?,
+             last_sync_at = ?, last_error = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.name?.trim() || cur.name,
+        patch.transport ?? cur.transport,
+        patch.url !== undefined ? patch.url : cur.url,
+        patch.command !== undefined ? patch.command : cur.command,
+        JSON.stringify(patch.args ?? cur.args),
+        JSON.stringify(patch.headers ?? cur.headers),
+        enabled ? 1 : 0,
+        patch.autoApproveReadOnly !== undefined
+          ? patch.autoApproveReadOnly
+            ? 1
+            : 0
+          : cur.autoApproveReadOnly
+            ? 1
+            : 0,
+        status,
+        JSON.stringify(patch.tools ?? cur.tools),
+        patch.lastSyncAt !== undefined ? patch.lastSyncAt : cur.lastSyncAt,
+        patch.lastError !== undefined ? patch.lastError : cur.lastError,
+        id,
+      );
+    return this.getMcpServer(id);
+  }
+
+  deleteMcpServer(id: string): boolean {
+    const res = this.db.query("DELETE FROM mcp_servers WHERE id = ?").run(id);
+    return res.changes > 0;
+  }
+
+  // ==================== CONNECTOR SNAPSHOTS ====================
+
+  getConnectorSnapshot<T>(key: string): { payload: T; updatedAt: string } | null {
+    const row = this.db
+      .query("SELECT payload_json, updated_at FROM connector_snapshots WHERE key = ?")
+      .get(key) as { payload_json: string; updated_at: string } | null;
+    if (!row) return null;
+    try {
+      return {
+        payload: JSON.parse(row.payload_json) as T,
+        updatedAt: String(row.updated_at),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  setConnectorSnapshot(key: string, payload: unknown): void {
+    this.db
+      .query(
+        `INSERT INTO connector_snapshots (key, payload_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at`,
+      )
+      .run(key, JSON.stringify(payload), nowIso());
+  }
+
+  getPersonalContextSnapshot(): PersonalContextSnapshot {
+    const empty = createEmptyPersonalContext();
+    const cal = this.getConnectorSnapshot<{
+      events?: CalendarEventSummary[];
+      conflicts?: CalendarConflict[];
+    }>("calendar");
+    const gm = this.getConnectorSnapshot<{
+      messages?: GmailMessageSummary[];
+      unreadCount?: number;
+    }>("gmail");
+
+    return {
+      calendar: {
+        events: Array.isArray(cal?.payload?.events) ? cal.payload.events : empty.calendar.events,
+        conflicts: Array.isArray(cal?.payload?.conflicts)
+          ? cal.payload.conflicts
+          : empty.calendar.conflicts,
+        syncedAt: cal?.updatedAt ?? null,
+      },
+      gmail: {
+        messages: Array.isArray(gm?.payload?.messages)
+          ? gm.payload.messages
+          : empty.gmail.messages,
+        unreadCount:
+          typeof gm?.payload?.unreadCount === "number"
+            ? gm.payload.unreadCount
+            : 0,
+        syncedAt: gm?.updatedAt ?? null,
+      },
+    };
+  }
+
+  // ==================== PENDING APPROVAL ACTIONS ====================
+
+  private mapPendingAction(r: Record<string, unknown>): PendingAction {
+    let payload: Record<string, unknown> = {};
+    try {
+      payload = JSON.parse(String(r.payload_json ?? "{}")) as Record<string, unknown>;
+    } catch {
+      payload = {};
+    }
+    return {
+      id: String(r.id),
+      kind: String(r.kind) as PendingActionKind,
+      title: String(r.title),
+      summary: String(r.summary ?? ""),
+      payload,
+      status: String(r.status ?? "pending") as PendingActionStatus,
+      resultText: r.result_text ? String(r.result_text) : null,
+      createdAt: String(r.created_at),
+      resolvedAt: r.resolved_at ? String(r.resolved_at) : null,
+    };
+  }
+
+  listPendingActions(limit = 40): PendingAction[] {
+    const rows = this.db
+      .query(
+        `SELECT * FROM pending_actions
+         ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_at DESC
+         LIMIT ?`,
+      )
+      .all(limit) as Record<string, unknown>[];
+    return rows.map((r) => this.mapPendingAction(r));
+  }
+
+  getPendingAction(id: string): PendingAction | null {
+    const row = this.db
+      .query("SELECT * FROM pending_actions WHERE id = ?")
+      .get(id) as Record<string, unknown> | null;
+    return row ? this.mapPendingAction(row) : null;
+  }
+
+  createPendingAction(input: {
+    kind: PendingActionKind;
+    title: string;
+    summary: string;
+    payload: Record<string, unknown>;
+  }): PendingAction {
+    const id = `act_${randomUUID().slice(0, 8)}`;
+    const now = nowIso();
+    this.db
+      .query(
+        `INSERT INTO pending_actions
+         (id, kind, title, summary, payload_json, status, result_text, created_at, resolved_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)`,
+      )
+      .run(
+        id,
+        input.kind,
+        input.title.trim(),
+        input.summary.trim(),
+        JSON.stringify(input.payload),
+        now,
+      );
+    return this.getPendingAction(id)!;
+  }
+
+  updatePendingAction(
+    id: string,
+    patch: {
+      status?: PendingActionStatus;
+      resultText?: string | null;
+    },
+  ): PendingAction | null {
+    const cur = this.getPendingAction(id);
+    if (!cur) return null;
+    const status = patch.status ?? cur.status;
+    const resolvedAt =
+      status !== "pending" ? cur.resolvedAt ?? nowIso() : cur.resolvedAt;
+    this.db
+      .query(
+        `UPDATE pending_actions
+         SET status = ?, result_text = ?, resolved_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        status,
+        patch.resultText !== undefined ? patch.resultText : cur.resultText,
+        resolvedAt,
+        id,
+      );
+    return this.getPendingAction(id);
   }
 
   // ==================== SCHEDULES ====================

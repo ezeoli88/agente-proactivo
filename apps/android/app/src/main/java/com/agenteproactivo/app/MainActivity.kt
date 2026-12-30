@@ -2,8 +2,6 @@ package com.agenteproactivo.app
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -36,26 +34,22 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
-import androidx.core.app.NotificationCompat
-import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.webkit.WebViewAssetLoader
 import org.json.JSONObject
-import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : AppCompatActivity() {
 
     companion object {
-        private const val PREFS_NAME = "agente_proactivo_prefs"
-        private const val KEY_URL = "daemon_url"
-        private const val KEY_TOKEN = "remote_token"
-        private const val KEY_BUNDLED_SIG = "bundled_pairing_sig"
-        private const val CHANNEL_ID = "agente_proactivo_alerts"
+        private const val PREFS_NAME = NotificationHelper.PREFS_NAME
+        private const val KEY_URL = NotificationHelper.KEY_URL
+        private const val KEY_TOKEN = NotificationHelper.KEY_TOKEN
+        private const val KEY_BUNDLED_SIG = NotificationHelper.KEY_BUNDLED_SIG
         private const val APP_ENTRY_URL =
             "http://appassets.androidplatform.net/assets/www/index.html"
     }
 
-    private val notifSeq = AtomicInteger(100)
     private lateinit var rootContainer: FrameLayout
     private var webView: WebView? = null
     private var pairingView: View? = null
@@ -63,7 +57,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        createNotificationChannel()
+        NotificationHelper.ensureChannels(this)
         requestNotificationPermissionIfNeeded()
 
         rootContainer = FrameLayout(this).apply {
@@ -71,10 +65,11 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
-            setBackgroundColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#111113"))
             fitsSystemWindows = true
         }
         setContentView(rootContainer)
+        applySystemBarTheme(isDark = true)
 
         onBackPressedDispatcher.addCallback(
             this,
@@ -95,6 +90,7 @@ class MainActivity : AppCompatActivity() {
         val pairedFromIntent = handlePairingIntent(intent)
         val saved = loadPairingConfig()
         if (pairedFromIntent || saved.first.isNotBlank()) {
+            AgentNotificationService.start(this, reconnect = pairedFromIntent)
             showWebApp(reload = true)
         } else {
             showPairingScreen()
@@ -164,6 +160,7 @@ class MainActivity : AppCompatActivity() {
             .putString(KEY_URL, cleanUrl)
             .putString(KEY_TOKEN, cleanToken)
             .apply()
+        AgentNotificationService.start(this, reconnect = true)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -180,7 +177,7 @@ class MainActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
             )
-            setBackgroundColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#111113"))
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -247,7 +244,7 @@ class MainActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
             )
-            setBackgroundColor(Color.parseColor("#FAF9F7"))
+            setBackgroundColor(Color.parseColor("#111113"))
             isFillViewport = true
         }
 
@@ -261,9 +258,9 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(22), dp(26), dp(22), dp(26))
             background = GradientDrawable().apply {
-                setColor(Color.WHITE)
+                setColor(Color.parseColor("#1C1C21"))
                 cornerRadius = dp(18).toFloat()
-                setStroke(dp(1), Color.parseColor("#1A18181B"))
+                setStroke(dp(1), Color.parseColor("#29FFFFFF"))
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -273,14 +270,14 @@ class MainActivity : AppCompatActivity() {
 
         val title = TextView(this).apply {
             text = "Vincular Agente Proactivo"
-            setTextColor(Color.parseColor("#18181B"))
+            setTextColor(Color.parseColor("#F4F4F5"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
             typeface = Typeface.DEFAULT_BOLD
         }
 
         val subtitle = TextView(this).apply {
             text = "Escaneá el QR en Ajustes de tu PC y tocá «Abrir y vincular», o pegá los datos de conexión abajo."
-            setTextColor(Color.parseColor("#52525B"))
+            setTextColor(Color.parseColor("#B4B4C0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             setPadding(0, dp(6), 0, dp(18))
         }
@@ -288,8 +285,8 @@ class MainActivity : AppCompatActivity() {
         val urlInput = EditText(this).apply {
             hint = "http://100.x.x.x:3742"
             setText(savedUrl)
-            setTextColor(Color.parseColor("#18181B"))
-            setHintTextColor(Color.parseColor("#8C8C96"))
+            setTextColor(Color.parseColor("#F4F4F5"))
+            setHintTextColor(Color.parseColor("#7E7E8C"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.MONOSPACE
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
@@ -300,8 +297,8 @@ class MainActivity : AppCompatActivity() {
         val tokenInput = EditText(this).apply {
             hint = "Token Bearer (ap_ts_...)"
             setText(savedToken)
-            setTextColor(Color.parseColor("#18181B"))
-            setHintTextColor(Color.parseColor("#8C8C96"))
+            setTextColor(Color.parseColor("#F4F4F5"))
+            setHintTextColor(Color.parseColor("#7E7E8C"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.MONOSPACE
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
@@ -318,12 +315,12 @@ class MainActivity : AppCompatActivity() {
         val pasteBtn = Button(this).apply {
             text = "Pegar enlace QR o JSON"
             isAllCaps = false
-            setTextColor(Color.parseColor("#18181B"))
+            setTextColor(Color.parseColor("#F4F4F5"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F5F4F1"))
+                setColor(Color.parseColor("#232329"))
                 cornerRadius = dp(10).toFloat()
-                setStroke(dp(1), Color.parseColor("#2418181B"))
+                setStroke(dp(1), Color.parseColor("#29FFFFFF"))
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -356,10 +353,10 @@ class MainActivity : AppCompatActivity() {
         val connectBtn = Button(this).apply {
             text = "Conectar"
             isAllCaps = false
-            setTextColor(Color.WHITE)
+            setTextColor(Color.parseColor("#111113"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#18181B"))
+                setColor(Color.parseColor("#F4F4F5"))
                 cornerRadius = dp(10).toFloat()
             }
             layoutParams = LinearLayout.LayoutParams(
@@ -453,10 +450,21 @@ class MainActivity : AppCompatActivity() {
 
     private fun inputBg(): GradientDrawable =
         GradientDrawable().apply {
-            setColor(Color.WHITE)
+            setColor(Color.parseColor("#16161A"))
             cornerRadius = dp(10).toFloat()
-            setStroke(dp(1), Color.parseColor("#2418181B"))
+            setStroke(dp(1), Color.parseColor("#29FFFFFF"))
         }
+
+    private fun applySystemBarTheme(isDark: Boolean) {
+        val bg = if (isDark) Color.parseColor("#111113") else Color.WHITE
+        window.statusBarColor = bg
+        window.navigationBarColor = bg
+        val insets = WindowCompat.getInsetsController(window, window.decorView)
+        insets.isAppearanceLightStatusBars = !isDark
+        insets.isAppearanceLightNavigationBars = !isDark
+        rootContainer.setBackgroundColor(bg)
+        webView?.setBackgroundColor(bg)
+    }
 
     private fun dp(value: Int): Int =
         TypedValue.applyDimension(
@@ -464,18 +472,6 @@ class MainActivity : AppCompatActivity() {
             value.toFloat(),
             resources.displayMetrics,
         ).toInt()
-
-    private fun createNotificationChannel() {
-        val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            "Avisos de Agente Proactivo",
-            NotificationManager.IMPORTANCE_DEFAULT,
-        ).apply {
-            description = "Notificaciones de PRs, CI y objetivos completados"
-        }
-        mgr.createNotificationChannel(channel)
-    }
 
     private fun requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -521,25 +517,19 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun notify(title: String, body: String) {
-            if (
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                ContextCompat.checkSelfPermission(
-                    this@MainActivity,
-                    Manifest.permission.POST_NOTIFICATIONS,
-                ) != PackageManager.PERMISSION_GRANTED
-            ) {
-                return
+            NotificationHelper.showAlertNotification(this@MainActivity, title, body, -1L)
+        }
+
+        @JavascriptInterface
+        fun notifyWithId(title: String, body: String, id: Long) {
+            NotificationHelper.showAlertNotification(this@MainActivity, title, body, id)
+        }
+
+        @JavascriptInterface
+        fun setTheme(isDark: Boolean) {
+            runOnUiThread {
+                applySystemBarTheme(isDark)
             }
-            val notif = NotificationCompat.Builder(this@MainActivity, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_launcher_foreground)
-                .setContentTitle(title)
-                .setContentText(body)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-                .setAutoCancel(true)
-                .build()
-            NotificationManagerCompat.from(this@MainActivity)
-                .notify(notifSeq.incrementAndGet(), notif)
         }
     }
 }
