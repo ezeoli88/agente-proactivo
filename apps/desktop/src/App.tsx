@@ -46,6 +46,7 @@ import { isTauriEnv, tauriListen } from "./lib/tauri";
 
 const STORAGE_THEME_KEY = "agente_proactivo_theme";
 const MissionsDialog = lazy(() => import("./components/MissionsDialog"));
+const PlanningDialog = lazy(() => import("./components/PlanningDialog"));
 const SettingsModal = lazy(() =>
   import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal })),
 );
@@ -150,6 +151,7 @@ export function App() {
   );
   const [openThreadId, setOpenThreadId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [planningMode, setPlanningMode] = useState<"day" | "report" | null>(null);
   const [resolvedDark, setResolvedDark] = useState(() => {
     if (typeof document !== "undefined" && document.documentElement.dataset.theme) {
       return document.documentElement.dataset.theme === "dark";
@@ -389,6 +391,7 @@ export function App() {
     if (!isTauriEnv()) return;
     const event = tauriListen<boolean>("sphere-open", ({ payload }) => {
       setSettingsOpen(false);
+      setPlanningMode(null);
       setMissionEntry(payload ? {} : null);
       if (!payload && isMobileViewport) setRightVisible(false);
     });
@@ -636,8 +639,10 @@ export function App() {
   }, []);
   const handleReconnect = useCallback(() => setConnEpoch((n) => n + 1), []);
   const handleCloseMissions = useCallback(() => setMissionEntry(null), []);
+  const handleClosePlanning = useCallback(() => setPlanningMode(null), []);
   const handleMissionThread = useCallback((id: string) => {
     setMissionEntry(null);
+    setSettingsOpen(false);
     setRightVisible(true);
     setOpenThreadId(id);
   }, []);
@@ -679,23 +684,11 @@ export function App() {
           <ThreadsRail
             missions={missions}
             onMissions={setMissionEntry}
-            proactivity={proactivity}
-            preferences={preferences}
             threads={threads}
             threadStreams={threadStreams}
-            watched={watched}
             goals={goals}
-            tasks={tasks}
-            schedules={schedules}
-            memory={memory}
-            connectors={connectors}
-            mcpServers={mcpServers}
-            personalContext={personalContext}
-            traces={traces}
             runtime={runtime}
-            availableClis={availableClis}
             models={models}
-            remote={remote}
             openThreadId={openThreadId}
             onRefreshModels={refreshModels}
             onOpenThread={handleOpenThread}
@@ -707,35 +700,6 @@ export function App() {
             onUpdateThreadConfig={handleUpdateThreadConfig}
             onApproveThread={handleApproveThread}
             onRejectThread={handleRejectThread}
-            onAddWatched={handleAddWatched}
-            onRemoveWatched={handleRemoveWatched}
-            onScanNow={handleScanNow}
-            onAskRepo={handleAskRepo}
-            onCreateGoal={handleCreateGoal}
-            onUpdateGoal={handleUpdateGoal}
-            onDeleteGoal={handleDeleteGoal}
-            onRunGoal={handleRunGoal}
-            onCreateTask={handleCreateTask}
-            onUpdateTask={handleUpdateTask}
-            onDeleteTask={handleDeleteTask}
-            onUpdateConnector={handleUpdateConnector}
-            onSyncConnector={handleSyncConnector}
-            onSyncAllConnectors={handleSyncAllConnectors}
-            onRunBriefingNow={handleRunBriefingNow}
-            onCreateMcpServer={handleCreateMcpServer}
-            onUpdateMcpServer={handleUpdateMcpServer}
-            onDeleteMcpServer={handleDeleteMcpServer}
-            onRefreshMcpServer={handleRefreshMcpServer}
-            onSyncAgyMcpServers={handleSyncAgyMcpServers}
-            onDiscoverMcpServers={handleDiscoverMcpServers}
-            onImportMcpServer={handleImportMcpServer}
-            onAskPrompt={handleSendMessage}
-            onCreateSchedule={handleCreateSchedule}
-            onToggleSchedule={handleToggleSchedule}
-            onDeleteSchedule={handleDeleteSchedule}
-            onRunSchedule={handleRunSchedule}
-            onSaveMemory={handleSaveMemory}
-            onRunDreaming={handleRunDreaming}
             onHidePanel={handleHideRightPanel}
           />
         </Suspense>
@@ -758,18 +722,84 @@ export function App() {
         </Suspense>
       )}
 
+      {planningMode && (
+        <Suspense fallback={null}>
+          <PlanningDialog
+            initial={planningMode}
+            close={handleClosePlanning}
+            revision={[
+              personalContext.calendar.syncedAt,
+              ...tasks.map((t) => t.updatedAt),
+              ...goals.map((g) => g.updatedAt),
+              ...(preferences?.items ?? [])
+                .filter((item) => item.status === "active" && item.key.startsWith("duration."))
+                .map((item) => item.key + "=" + item.value),
+            ].join("/")}
+            complete={(id) => handleUpdateTask(id, { status: "done" })}
+          />
+        </Suspense>
+      )}
+
       {settingsOpen && (
         <Suspense fallback={null}>
           <SettingsModal
             config={config}
+            connected={connected}
+            isMobileViewport={isMobileViewport}
             models={models}
             runtime={runtime}
             remote={remote}
+            availableClis={availableClis}
+            missions={missions}
+            proactivity={proactivity}
+            preferences={preferences}
+            watched={watched}
+            goals={goals}
+            tasks={tasks}
+            schedules={schedules}
+            memory={memory}
+            connectors={connectors}
+            mcpServers={mcpServers}
+            personalContext={personalContext}
+            traces={traces}
             onClose={handleCloseSettings}
             onUpdateConfig={updateConfig}
+            onKillSwitch={handleKillSwitch}
+            onResumeRuntime={handleResumeRuntime}
             onRefreshModels={refreshModels}
             onRotateToken={handleRotateToken}
             onReconnect={handleReconnect}
+            onOpenMissions={setMissionEntry}
+            onOpenPlanning={setPlanningMode}
+            onAddWatched={handleAddWatched}
+            onRemoveWatched={handleRemoveWatched}
+            onScanNow={handleScanNow}
+            onAskRepo={handleAskRepo}
+            onAskPrompt={handleSendMessage}
+            onCreateGoal={handleCreateGoal}
+            onUpdateGoal={handleUpdateGoal}
+            onDeleteGoal={handleDeleteGoal}
+            onRunGoal={handleRunGoal}
+            onCreateTask={handleCreateTask}
+            onUpdateTask={handleUpdateTask}
+            onDeleteTask={handleDeleteTask}
+            onUpdateConnector={handleUpdateConnector}
+            onSyncConnector={handleSyncConnector}
+            onSyncAllConnectors={handleSyncAllConnectors}
+            onRunBriefingNow={handleRunBriefingNow}
+            onCreateMcpServer={handleCreateMcpServer}
+            onUpdateMcpServer={handleUpdateMcpServer}
+            onDeleteMcpServer={handleDeleteMcpServer}
+            onRefreshMcpServer={handleRefreshMcpServer}
+            onSyncAgyMcpServers={handleSyncAgyMcpServers}
+            onDiscoverMcpServers={handleDiscoverMcpServers}
+            onImportMcpServer={handleImportMcpServer}
+            onCreateSchedule={handleCreateSchedule}
+            onToggleSchedule={handleToggleSchedule}
+            onDeleteSchedule={handleDeleteSchedule}
+            onRunSchedule={handleRunSchedule}
+            onSaveMemory={handleSaveMemory}
+            onRunDreaming={handleRunDreaming}
           />
         </Suspense>
       )}

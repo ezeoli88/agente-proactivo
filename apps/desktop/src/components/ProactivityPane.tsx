@@ -275,7 +275,7 @@ function Rules({ state, run, watched }: PaneProps & { watched: WatchedTarget[] }
                 </option>
               ))}
             </select>
-            {!local.length && <small>Agregá un repositorio con su ruta local en Contexto.</small>}
+            {!local.length && <small>Agregá un repositorio con su ruta local en Configuración → Contexto.</small>}
           </label>
         ) : (
           <label>
@@ -382,7 +382,7 @@ function Rules({ state, run, watched }: PaneProps & { watched: WatchedTarget[] }
             {spec.autoStart && (
               <p className="pa-note">
                 Esta regla puede consumir IA. Hasta tres inicios por hora. Los casos que requieran
-                revisión quedan en Hilos → Misiones.
+                revisión quedan en Configuración → Vida → Misiones.
               </p>
             )}
           </>
@@ -482,7 +482,7 @@ function Rules({ state, run, watched }: PaneProps & { watched: WatchedTarget[] }
                   setNotice(
                     item.proposal.kind === "rule"
                       ? "Regla pausada. Podés editarla y probarla abajo."
-                      : "Programación pausada. Podés activarla desde Vida.",
+                      : "Programación pausada. Podés activarla desde Configuración → Vida.",
                   );
                 })
               }

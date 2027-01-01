@@ -909,6 +909,11 @@ body,
   gap: 2px;
 }
 
+.picker-pop-down {
+  top: 30px;
+  bottom: auto;
+}
+
 .picker-item {
   width: 100%;
   text-align: left;

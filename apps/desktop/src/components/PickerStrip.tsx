@@ -16,6 +16,7 @@ interface PickerStripProps {
   model: string;
   effort: EffortLevel;
   catalogs?: Partial<ModelCatalogMap>;
+  placement?: "up" | "down";
   onRefreshModels?: () => Promise<void> | void;
   onChange: (next: {
     provider: ProviderId;
@@ -35,6 +36,7 @@ export const PickerStrip = memo(function PickerStrip({
   model,
   effort,
   catalogs,
+  placement = "up",
   onRefreshModels,
   onChange,
 }: PickerStripProps) {
@@ -101,7 +103,7 @@ export const PickerStrip = memo(function PickerStrip({
         </button>
 
         {openMenu === "provider" && (
-          <div className="popover-surface picker-pop">
+          <div className={`popover-surface picker-pop${placement === "down" ? " picker-pop-down" : ""}`}>
             {PROVIDER_LIST.map((p) => {
               const active = p.id === provider;
               return (
@@ -176,7 +178,7 @@ export const PickerStrip = memo(function PickerStrip({
         </button>
 
         {openMenu === "model" && (
-          <div className="popover-surface picker-pop" style={{ minWidth: 236 }}>
+          <div className={`popover-surface picker-pop${placement === "down" ? " picker-pop-down" : ""}`} style={{ minWidth: 236 }}>
             <div
               style={{
                 display: "flex",
@@ -276,7 +278,7 @@ export const PickerStrip = memo(function PickerStrip({
           </button>
 
           {openMenu === "effort" && (
-            <div className="popover-surface picker-pop">
+            <div className={`popover-surface picker-pop${placement === "down" ? " picker-pop-down" : ""}`}>
               {visibleEfforts.map((ef) => {
                 const active = ef.id === effectiveEffort;
                 return (

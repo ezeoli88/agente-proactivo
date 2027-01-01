@@ -761,8 +761,8 @@ export const OrchestratorPane = memo(function OrchestratorPane({
                 role="menuitem"
                 tabIndex={botMenuOpen ? 0 : -1}
                 className="float-circle-btn"
-                aria-label="Ajustes (tema, acabado de esfera, nombre y Tailscale)"
-                title="Ajustes (tema, acabado de esfera, nombre y Tailscale)"
+                aria-label="Configuración"
+                title="Configuración (general, modelos, vida, proactividad, memoria y contexto)"
                 onClick={() => {
                   setBotMenuOpen(false);
                   onOpenSettings();

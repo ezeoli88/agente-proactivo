@@ -541,7 +541,7 @@ function NewMission({
             cinco clones de confianza.
           </p>
           {local.length < 2 && (
-            <p className="ms-note">Agregá repositorios con rutas locales en Contexto.</p>
+            <p className="ms-note">Agregá repositorios con rutas locales en Configuración → Contexto.</p>
           )}
           {repos.map((row, i) => (
             <div className="ms-stage-editor" key={i}>
