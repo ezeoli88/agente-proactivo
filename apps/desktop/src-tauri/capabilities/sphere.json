@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "sphere",
+  "description": "Move the floating sphere and receive window events.",
+  "windows": ["sphere"],
+  "permissions": ["core:event:default", "core:window:allow-start-dragging"]
+}

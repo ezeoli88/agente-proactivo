@@ -2,6 +2,22 @@ import type {
   AgentGoal,
   AgentSchedule,
   AgentThread,
+  Mission,
+  DeliveryRequest,
+  MissionAction,
+  MissionInput,
+  MissionOptions,
+  VerifiedSolution,
+  DayPlan,
+  PreferenceAction,
+  PreferenceState,
+  DaySettings,
+  ActivityReport,
+  PerformanceSettings,
+  SequenceInput,
+  AutomationRule,
+  FocusSettings,
+  RuleDraft,
   BotConfig,
   ConnectorConfig,
   ConnectorId,
@@ -43,20 +59,35 @@ const DEFAULT_BASE_URL = "http://127.0.0.1:3742";
 const STORAGE_URL_KEY = "agente_proactivo_daemon_url";
 const STORAGE_TOKEN_KEY = "agente_proactivo_remote_token";
 
+let cachedConn: { baseUrl: string; token: string } | null = null;
+let cachedSurface: SurfaceId | null = null;
+
 function detectClientSurface(): SurfaceId {
+  if (cachedSurface) return cachedSurface;
   if (isAndroidApp()) {
-    return "android";
+    cachedSurface = "android";
+  } else if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    cachedSurface = "desktop";
+  } else {
+    cachedSurface = "web";
   }
-  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-    return "desktop";
-  }
-  return "web";
+  return cachedSurface;
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (ev) => {
+    if (ev.key === STORAGE_URL_KEY || ev.key === STORAGE_TOKEN_KEY) {
+      cachedConn = null;
+    }
+  });
 }
 
 export function getDaemonConnection(): { baseUrl: string; token: string } {
+  if (cachedConn) return cachedConn;
   const androidCfg = getAndroidPairingConfig();
   if (androidCfg?.url) {
-    return { baseUrl: androidCfg.url, token: androidCfg.token };
+    cachedConn = { baseUrl: androidCfg.url, token: androidCfg.token };
+    return cachedConn;
   }
   const baseUrl =
     (typeof localStorage !== "undefined" &&
@@ -66,12 +97,14 @@ export function getDaemonConnection(): { baseUrl: string; token: string } {
     (typeof localStorage !== "undefined" &&
       localStorage.getItem(STORAGE_TOKEN_KEY)) ||
     "";
-  return { baseUrl: baseUrl.replace(/\/+$/, ""), token };
+  cachedConn = { baseUrl: baseUrl.replace(/\/+$/, ""), token };
+  return cachedConn;
 }
 
 export function setDaemonConnection(baseUrl: string, token: string): void {
   const cleanUrl = baseUrl.trim().replace(/\/+$/, "") || DEFAULT_BASE_URL;
   const cleanToken = token.trim();
+  cachedConn = { baseUrl: cleanUrl, token: cleanToken };
   if (typeof localStorage !== "undefined") {
     localStorage.setItem(STORAGE_URL_KEY, cleanUrl);
     localStorage.setItem(STORAGE_TOKEN_KEY, cleanToken);
@@ -106,6 +139,56 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const daemonApi = {
+  changePreference: (revision: string, action: PreferenceAction) =>
+    request<PreferenceState>("/api/preferences", {
+      method: "POST",
+      body: JSON.stringify({ ...action, revision }),
+    }),
+  dayPlan: (offset:number, patch?:{day:string;settings?:DaySettings;skip?:string;restore?:string}) =>
+    request<DayPlan>(`/api/planning/day?offset=${offset}`,patch?{method:"POST",body:JSON.stringify(patch)}:undefined),
+  performance: (days:number, settings?:PerformanceSettings) =>
+    request<ActivityReport>(`/api/performance?days=${days}`,settings?{method:"POST",body:JSON.stringify(settings)}:undefined),
+  createSequence:(input:SequenceInput)=>request<Mission[]>("/api/missions/sequence",{
+    method:"POST",body:JSON.stringify(input),
+  }),
+  deliver: (id: string, action: DeliveryRequest) =>
+    request<Mission>(`/api/missions/${encodeURIComponent(id)}/delivery`, {
+      method: "POST", body: JSON.stringify(action),
+    }),
+  scanOpportunities: () => request("/api/proactivity/opportunities/scan", {method:"POST"}),
+  decideOpportunity: (id: string, action:"draft"|"dismiss") =>
+    request(`/api/proactivity/opportunities/${encodeURIComponent(id)}`, {
+      method:"POST", body:JSON.stringify({action})
+    }),
+  createMission: (input: MissionInput) =>
+    request<Mission>("/api/missions", {method:"POST", body:JSON.stringify(input)}),
+  controlMission: (id: string, action: MissionAction, options?: MissionOptions) =>
+    request<Mission>(`/api/missions/${encodeURIComponent(id)}`, {
+      method:"POST", body:JSON.stringify({...options,action}),
+    }),
+  solutions: (id: string) =>
+    request<VerifiedSolution[]>(`/api/missions/${encodeURIComponent(id)}/solutions`),
+  forgetSolution: (id: string, solution: string) =>
+    request<{ ok: boolean }>(
+      `/api/missions/${encodeURIComponent(id)}/solutions/${encodeURIComponent(solution)}`,
+      { method: "DELETE" },
+    ),
+  saveRule: (rule: RuleDraft & Partial<Pick<AutomationRule, "enabled" | "id">>) =>
+    request<{id:string}>("/api/proactivity/rules", {method:"POST",body:JSON.stringify(rule)}),
+  simulateRule: (rule: RuleDraft, title: string) =>
+    request<{matches:boolean; text:string}>("/api/proactivity/rules/simulate",
+      {method:"POST",body:JSON.stringify({rule,title})}),
+  removeRule: (id: string) =>
+    request(`/api/proactivity/rules/${encodeURIComponent(id)}`, {method:"DELETE"}),
+  setFocus: (patch: Partial<FocusSettings> & {reset?:boolean}) =>
+    request<FocusSettings>("/api/proactivity/focus", {method:"PATCH",body:JSON.stringify(patch)}),
+  addCommitment: (title:string, kind:"promise"|"waiting", dueAt?:string) =>
+    request("/api/proactivity/commitments",{method:"POST",body:JSON.stringify({title,kind,dueAt})}),
+  changeCommitment: (id:string, operation:"start"|"dismiss"|"done"|"reopen"|"reschedule", dueAt?:string) =>
+    request(`/api/proactivity/commitments/${encodeURIComponent(id)}`,
+      {method:"POST",body:JSON.stringify({operation,dueAt})}),
+  alertFeedback: (id:number, value:"useful"|"later") =>
+    request(`/api/notifications/${id}/feedback`,{method:"POST",body:JSON.stringify({value})}),
   getSnapshot: () => request<DaemonSnapshot>("/api/snapshot"),
 
   updateConfig: (patch: Partial<BotConfig>) =>
@@ -455,18 +538,23 @@ export const daemonApi = {
 export function connectDaemonStream(
   onEvent: (event: DaemonEvent) => void,
   onStatus: (connected: boolean) => void,
+  options?: { scope?: "full" | "minimal" },
 ): () => void {
   let ws: WebSocket | null = null;
   let closed = false;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryDelay = 1000;
+  const scope = options?.scope ?? "full";
 
   const open = () => {
     if (closed) return;
+    if (typeof document !== "undefined" && document.hidden) return;
     const { baseUrl, token } = getDaemonConnection();
-    const wsUrl =
-      baseUrl.replace(/^http/, "ws") +
-      "/ws" +
-      (token ? `?token=${encodeURIComponent(token)}` : "");
+    const params = new URLSearchParams();
+    if (token) params.set("token", token);
+    if (scope === "minimal") params.set("scope", "minimal");
+    const qs = params.toString();
+    const wsUrl = baseUrl.replace(/^http/, "ws") + "/ws" + (qs ? `?${qs}` : "");
 
     try {
       ws = new WebSocket(wsUrl);
@@ -476,7 +564,10 @@ export function connectDaemonStream(
       return;
     }
 
-    ws.onopen = () => onStatus(true);
+    ws.onopen = () => {
+      retryDelay = 1000;
+      onStatus(true);
+    };
     ws.onmessage = (ev) => {
       try {
         const parsed = JSON.parse(String(ev.data)) as DaemonEvent;
@@ -489,6 +580,7 @@ export function connectDaemonStream(
       onStatus(false);
     };
     ws.onclose = () => {
+      ws = null;
       onStatus(false);
       if (!closed) scheduleReconnect();
     };
@@ -496,13 +588,35 @@ export function connectDaemonStream(
 
   const scheduleReconnect = () => {
     if (reconnectTimer) clearTimeout(reconnectTimer);
-    reconnectTimer = setTimeout(open, 2000);
+    if (typeof document !== "undefined" && document.hidden) return;
+    const wait = retryDelay;
+    retryDelay = Math.min(10_000, Math.round(retryDelay * 1.6));
+    reconnectTimer = setTimeout(open, wait);
   };
+
+  const onVisibility = () => {
+    if (closed || typeof document === "undefined") return;
+    if (!document.hidden && (!ws || ws.readyState === WebSocket.CLOSED)) {
+      retryDelay = 1000;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      open();
+    }
+  };
+
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibility);
+  }
 
   open();
 
   return () => {
     closed = true;
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibility);
+    }
     if (reconnectTimer) clearTimeout(reconnectTimer);
     ws?.close();
   };

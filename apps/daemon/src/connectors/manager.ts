@@ -9,6 +9,7 @@ import type {
 import type { DaemonRuntimeConfig } from "../config";
 import type { Store } from "../db";
 import type { EventHub } from "../events";
+import type { Proactivity } from "../runtime/proactivity";
 import {
   detectCalendarAlerts,
   detectGmailAlerts,
@@ -28,6 +29,12 @@ import {
 const MAX_SEEN_KEYS = 300;
 
 export class ConnectorManager {
+  private proactivity?: Proactivity;
+  private threadCursor = 0;
+
+  setProactivity(engine: Proactivity) {
+    this.proactivity = engine;
+  }
   private timer: ReturnType<typeof setInterval> | null = null;
   private syncingConnectors = new Map<
     ConnectorId,
@@ -213,12 +220,20 @@ export class ConnectorManager {
       }
 
       // gmail
+      const engine = this.proactivity;
+      const allThreads = engine?.commitments.trackedThreads() ?? [];
+      const start = this.threadCursor % Math.max(1, allThreads.length);
+      const threads = allThreads.slice(start).concat(allThreads.slice(0,start)).slice(0,12);
+      const scanSent = engine?.attention.settings.scanSent ?? false;
       const res = await syncGmail(conn, {
         demoMode: this.runtime.demoMode,
         cwd: this.runtime.orchestratorDir,
         userContext: this.getUserContext?.(),
+        tracking: {threads, scanSent},
       });
       if (this.store.isClosed()) return null;
+      this.threadCursor = start + threads.length;
+      const previousIds = new Set(this.store.getPersonalContextSnapshot().gmail.messages.map(m => m.id));
       this.store.setConnectorSnapshot("gmail", {
         messages: res.messages,
         unreadCount: res.unreadCount,
@@ -246,6 +261,18 @@ export class ConnectorManager {
       });
       if (doneTrace) this.events.emit({ type: "trace.updated", data: doneTrace });
 
+      if (engine && !this.store.getConfig().paused) {
+        const includeSent = scanSent && engine.attention.settings.scanSent;
+        const evidence = (res.evidence ?? []).filter(fact => includeSent || threads.includes(fact.threadId));
+        engine.commitments.observeMail(res.messages, evidence, includeSent);
+        for (const m of res.messages) {
+          if (previousIds.has(m.id)) continue;
+          engine.dispatch({
+            trigger:"gmail.received", key:m.id, title:m.subject,
+            sender:m.from.match(/[^\s<>@]+@[^\s<>@]+/)?.[0], detail:`${m.from} · ${m.snippet}`,
+          });
+        }
+      }
       if (!opts.silent) {
         const seen = this.loadSeenKeys();
         const alerts = detectGmailAlerts(res.messages, seen);

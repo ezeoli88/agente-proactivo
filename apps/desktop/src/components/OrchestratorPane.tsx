@@ -1,4 +1,12 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import type {
   AgentThread,
   BotConfig,
@@ -52,7 +60,389 @@ interface OrchestratorPaneProps {
   onRejectDecision: (messageId: string) => void;
 }
 
-export function OrchestratorPane({
+const OrchestratorMessageRow = memo(function OrchestratorMessageRow({
+  m,
+  linkedThread,
+  skipEnterAnim,
+  resolvedDark,
+  onOpenThread,
+  onTriggerDecision,
+  onRejectDecision,
+}: {
+  m: OrchestratorMessage;
+  linkedThread: AgentThread | undefined;
+  skipEnterAnim: boolean;
+  resolvedDark: boolean;
+  onOpenThread: (threadId: string) => void;
+  onTriggerDecision: (messageId: string) => void;
+  onRejectDecision: (messageId: string) => void;
+}) {
+  const [copied, setCopied] = useState(false);
+
+  if (m.role === "user") {
+    return (
+      <div className="user-bubble msg-enter orch-msg-item">
+        {m.text}
+      </div>
+    );
+  }
+
+  const decisionBrand = m.decisionCard
+    ? inferDecisionBrand(m.decisionCard)
+    : undefined;
+  const visibleCards = (m.cards ?? []).filter((c) => {
+    if (decisionBrand === "gmail" && c.type === "gmail") return false;
+    if (decisionBrand === "calendar" && c.type === "calendar") return false;
+    return true;
+  });
+
+  const visibleActions = (m.actions ?? []).filter(
+    (act) =>
+      !(m.decisionCard && act.label.startsWith("Pendiente de confirmación:")),
+  );
+
+  return (
+    <div
+      className={skipEnterAnim ? "orch-msg-item" : "orch-msg-item msg-enter"}
+      style={{ display: "flex", flexDirection: "column", gap: 10 }}
+    >
+      {m.text && (
+        <div className="prose-text">
+          <RichText text={m.text} />
+        </div>
+      )}
+
+      {visibleCards.length > 0 && (
+        <RichCardList cards={visibleCards} resolvedDark={resolvedDark} />
+      )}
+
+      {visibleActions.length > 0 && (
+        <div className="action-chips">
+          {visibleActions.map((act, idx) => (
+            <span
+              key={`${m.id}-act-${idx}`}
+              className={`action-chip${act.ok ? "" : " is-err"}`}
+              title={act.detail || act.action}
+            >
+              <span className="action-chip-mark">{act.ok ? "✓" : "✕"}</span>
+              <span>{act.label}</span>
+            </span>
+          ))}
+        </div>
+      )}
+
+      {m.mobileCard && (
+        <div className="soft-surface mobile-inline-card">
+          <div className="mobile-inline-head">
+            <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-1)" }}>
+              App Android · Tailscale
+            </span>
+            <span
+              className="mono"
+              style={{
+                fontSize: 11,
+                color: m.mobileCard.apkAvailable
+                  ? "var(--sig-ok)"
+                  : "var(--sig-warn)",
+              }}
+            >
+              {m.mobileCard.apkAvailable
+                ? `APK listo${m.mobileCard.apkSizeBytes ? ` · ${(m.mobileCard.apkSizeBytes / (1024 * 1024)).toFixed(1)} MB` : ""}`
+                : m.mobileCard.building
+                  ? "Compilando APK..."
+                  : "APK sin compilar"}
+            </span>
+          </div>
+
+          {m.mobileCard.mobileInstallUrl ? (
+            <div className="mobile-inline-body">
+              {!isAndroidApp() && (
+                <QrCodeSvg
+                  value={m.mobileCard.mobileInstallUrl}
+                  size={144}
+                  alt="QR para instalar app Android"
+                />
+              )}
+              <div className="mobile-inline-meta">
+                <div style={{ fontSize: 12.5, color: "var(--ink-2)", lineHeight: 1.45 }}>
+                  Escanea con tu Android, descarga e instala el APK y toca{" "}
+                  <strong>Abrir</strong>: entra conectado directo.
+                </div>
+                {m.mobileCard.tailscaleUrl && (
+                  <div
+                    className="mono"
+                    style={{ fontSize: 11, color: "var(--ink-3)", wordBreak: "break-all" }}
+                  >
+                    {m.mobileCard.tailscaleUrl}
+                  </div>
+                )}
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 2 }}>
+                  <a
+                    href={m.mobileCard.mobileInstallUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn-primary"
+                    style={{ padding: "5px 11px", fontSize: 12, textDecoration: "none" }}
+                  >
+                    Abrir descarga
+                  </a>
+                  <button
+                    type="button"
+                    className="btn-outline"
+                    style={{ padding: "5px 10px", fontSize: 12 }}
+                    onClick={() => {
+                      void navigator.clipboard
+                        .writeText(m.mobileCard!.mobileInstallUrl!)
+                        .then(() => {
+                          setCopied(true);
+                          setTimeout(() => setCopied(false), 1800);
+                        });
+                    }}
+                  >
+                    {copied ? "Copiado ✓" : "Copiar enlace"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-2)" }}>
+              Activa Tailscale en esta PC (IP 100.x) para generar el QR de descarga.
+            </div>
+          )}
+        </div>
+      )}
+
+      {linkedThread && (
+        <div>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => onOpenThread(linkedThread.id)}
+            style={{
+              padding: "6px 8px",
+              marginLeft: -8,
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 8,
+              fontSize: 12,
+              maxWidth: "100%",
+            }}
+          >
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.3"
+              style={{ opacity: 0.45, flexShrink: 0 }}
+            >
+              <path d="M3 2v5a4 4 0 0 0 4 4h6" />
+            </svg>
+            <StatusIcon status={linkedThread.status} />
+            <span
+              style={{
+                fontWeight: 500,
+                color: "var(--ink-2)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {linkedThread.title}
+            </span>
+          </button>
+        </div>
+      )}
+
+      {m.followUpText && (
+        <div className="prose-text">
+          <RichText text={m.followUpText} />
+        </div>
+      )}
+
+      {m.decisionCard && (
+        <BrandedDecisionCard
+          card={m.decisionCard}
+          messageId={m.id}
+          hasLinkedThread={Boolean(linkedThread)}
+          onOpenThread={
+            linkedThread ? () => onOpenThread(linkedThread.id) : undefined
+          }
+          onTrigger={() => onTriggerDecision(m.id)}
+          onReject={() => onRejectDecision(m.id)}
+        />
+      )}
+    </div>
+  );
+});
+
+const OrchestratorComposer = memo(function OrchestratorComposer({
+  config,
+  connected,
+  models,
+  runtime,
+  onCancelQueuedMessage,
+  onRefreshModels,
+  onChangeDefaults,
+  onSendMessage,
+}: {
+  config: BotConfig;
+  connected: boolean;
+  models: ModelCatalogMap;
+  runtime: RuntimeState;
+  onCancelQueuedMessage: (queueId: string) => void;
+  onRefreshModels: () => Promise<void>;
+  onChangeDefaults: (next: {
+    provider: ProviderId;
+    model: string;
+    effort: EffortLevel;
+  }) => void;
+  onSendMessage: (text: string) => void;
+}) {
+  const [input, setInput] = useState("");
+  const queuedMessages = runtime.queuedOrchestratorMessages ?? [];
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const text = input.trim();
+    if (!text) return;
+    setInput("");
+    onSendMessage(text);
+  };
+
+  return (
+    <div className="composer-dock">
+      <div className="composer-inner">
+        {queuedMessages.length > 0 && (
+          <div className="queue-tray msg-enter">
+            <div className="queue-tray-head mono">
+              <span>En cola ({queuedMessages.length})</span>
+            </div>
+            {queuedMessages.map((q) => (
+              <div key={q.id} className="queue-tray-item">
+                <span className="queue-tray-text">{q.text}</span>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  title="Quitar de la cola"
+                  style={{
+                    padding: "2px 6px",
+                    fontSize: 11,
+                    color: "var(--ink-3)",
+                    flexShrink: 0,
+                  }}
+                  onClick={() => onCancelQueuedMessage(q.id)}
+                >
+                  ✕
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit} className="composer-box composer-pill">
+          <input
+            type="text"
+            className="composer-input"
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            placeholder={
+              runtime.orchestratorBusy
+                ? `Encolar siguiente mensaje para ${config.name}...`
+                : `Envía un mensaje a ${config.name}...`
+            }
+          />
+          <button
+            type="submit"
+            aria-label="Enviar al orquestador"
+            className="btn-primary send-circle"
+          >
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <line x1="12" y1="19" x2="12" y2="5" />
+              <polyline points="5 12 12 5 19 12" />
+            </svg>
+          </button>
+        </form>
+
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent:
+              !connected ||
+              config.paused ||
+              (queuedMessages.length === 0 && runtime.orchestratorQueueLength > 0)
+                ? "space-between"
+                : "flex-end",
+            padding: "0 8px",
+            gap: 8,
+          }}
+        >
+          {(!connected ||
+            config.paused ||
+            (queuedMessages.length === 0 && runtime.orchestratorQueueLength > 0)) && (
+            <span
+              className="mono"
+              style={{
+                fontSize: 12,
+                color: !connected || config.paused ? "var(--sig-warn)" : "var(--ink-3)",
+              }}
+            >
+              {!connected ? (
+                <>
+                  reconectando daemon...
+                  {isAndroidApp() && (
+                    <>
+                      {" · "}
+                      <button
+                        type="button"
+                        onClick={() => openAndroidPairingScreen()}
+                        style={{
+                          background: "none",
+                          border: 0,
+                          padding: 0,
+                          color: "inherit",
+                          textDecoration: "underline",
+                          cursor: "pointer",
+                          font: "inherit",
+                        }}
+                      >
+                        re-vincular
+                      </button>
+                    </>
+                  )}
+                </>
+              ) : config.paused
+                ? "pausado (kill switch)"
+                : `tareas en cola: ${runtime.orchestratorQueueLength}`}
+            </span>
+          )}
+
+          <PickerStrip
+            provider={config.provider}
+            model={config.model}
+            effort={config.effort}
+            catalogs={models}
+            onRefreshModels={onRefreshModels}
+            onChange={onChangeDefaults}
+          />
+        </div>
+      </div>
+    </div>
+  );
+});
+
+export const OrchestratorPane = memo(function OrchestratorPane({
   config,
   mood,
   resolvedDark,
@@ -76,15 +466,14 @@ export function OrchestratorPane({
   onTriggerDecision,
   onRejectDecision,
 }: OrchestratorPaneProps) {
-  const [input, setInput] = useState("");
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState(config.name);
-  const [copiedCardId, setCopiedCardId] = useState<string | null>(null);
   const [botMenuOpen, setBotMenuOpen] = useState(false);
 
   const botMenuWrapRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const streamContentRef = useRef<HTMLDivElement | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
   const wasStreamingRef = useRef(false);
   const streamedMessageIdsRef = useRef<Set<string>>(new Set());
 
@@ -97,6 +486,34 @@ export function OrchestratorPane({
     }
     wasStreamingRef.current = false;
   }
+
+  const threadsById = useMemo(
+    () => new Map(threads.map((t) => [t.id, t])),
+    [threads],
+  );
+
+  const scheduleScrollBottom = useCallback((onlyIfNearBottom: boolean) => {
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const scroller = scrollRef.current;
+      if (!scroller) return;
+      if (onlyIfNearBottom) {
+        const distFromBottom =
+          scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+        if (distFromBottom >= 140) return;
+      }
+      scroller.scrollTop = scroller.scrollHeight;
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setDraftName(config.name);
@@ -124,30 +541,22 @@ export function OrchestratorPane({
   }, [botMenuOpen]);
 
   useEffect(() => {
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [messages, streamingText, runtime.orchestratorBusy, runtime.activityLabel]);
+    scheduleScrollBottom(false);
+  }, [messages.length, runtime.orchestratorBusy, runtime.activityLabel, scheduleScrollBottom]);
 
   // Keep scrolling smoothly as animated StreamingText reveals new lines
   useEffect(() => {
     const contentEl = streamContentRef.current;
     if (!contentEl || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => {
-      const scroller = scrollRef.current;
-      if (!scroller) return;
-      const distFromBottom =
-        scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-      if (distFromBottom < 140) {
-        scroller.scrollTop = scroller.scrollHeight;
-      }
+      scheduleScrollBottom(true);
     });
     ro.observe(contentEl);
     return () => ro.disconnect();
-  }, []);
+  }, [scheduleScrollBottom]);
 
   const anyActive =
     runtime.orchestratorBusy || runtime.activeThreadIds.length > 0;
-  const queuedMessages = runtime.queuedOrchestratorMessages ?? [];
 
   const commitName = () => {
     const trimmed = draftName.trim();
@@ -159,13 +568,10 @@ export function OrchestratorPane({
     setEditingName(false);
   };
 
-  const handleSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    const text = input.trim();
-    if (!text) return;
-    setInput("");
-    onSendMessage(text);
-  };
+  const handleSphereActivate = useCallback(() => {
+    setEditingName(false);
+    setBotMenuOpen((v) => !v);
+  }, []);
 
   return (
     <main className="center-pane">
@@ -182,10 +588,7 @@ export function OrchestratorPane({
             finish={config.finish}
             name={config.name}
             menuOpen={botMenuOpen}
-            onActivate={() => {
-              setEditingName(false);
-              setBotMenuOpen((v) => !v);
-            }}
+            onActivate={handleSphereActivate}
           />
 
           <div className="name-pill-wrap">
@@ -421,218 +824,18 @@ export function OrchestratorPane({
       {/* Scrollable Editorial Chat Stream */}
       <div ref={scrollRef} className="orch-scroll">
         <div ref={streamContentRef} className="orch-stream">
-          {messages.map((m) => {
-            if (m.role === "user") {
-              return (
-                <div key={m.id} className="user-bubble msg-enter">
-                  {m.text}
-                </div>
-              );
-            }
-
-            const linkedThread = m.threadId
-              ? threads.find((t) => t.id === m.threadId)
-              : undefined;
-            const skipEnterAnim = streamedMessageIdsRef.current.has(m.id);
-            const decisionBrand = m.decisionCard
-              ? inferDecisionBrand(m.decisionCard)
-              : undefined;
-            const visibleCards = (m.cards ?? []).filter((c) => {
-              if (decisionBrand === "gmail" && c.type === "gmail") return false;
-              if (decisionBrand === "calendar" && c.type === "calendar") {
-                return false;
-              }
-              return true;
-            });
-
-            const visibleActions = (m.actions ?? []).filter(
-              (act) =>
-                !(
-                  m.decisionCard &&
-                  act.label.startsWith("Pendiente de confirmación:")
-                ),
-            );
-
-            return (
-              <div
-                key={m.id}
-                className={skipEnterAnim ? undefined : "msg-enter"}
-                style={{ display: "flex", flexDirection: "column", gap: 10 }}
-              >
-                {m.text && (
-                  <div className="prose-text">
-                    <RichText text={m.text} />
-                  </div>
-                )}
-
-                {visibleCards.length > 0 && (
-                  <RichCardList cards={visibleCards} resolvedDark={resolvedDark} />
-                )}
-
-                {visibleActions.length > 0 && (
-                  <div className="action-chips">
-                    {visibleActions.map((act, idx) => (
-                      <span
-                        key={`${m.id}-act-${idx}`}
-                        className={`action-chip${act.ok ? "" : " is-err"}`}
-                        title={act.detail || act.action}
-                      >
-                        <span className="action-chip-mark">
-                          {act.ok ? "✓" : "✕"}
-                        </span>
-                        <span>{act.label}</span>
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                {m.mobileCard && (
-                  <div className="soft-surface mobile-inline-card">
-                    <div className="mobile-inline-head">
-                      <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-1)" }}>
-                        App Android · Tailscale
-                      </span>
-                      <span
-                        className="mono"
-                        style={{
-                          fontSize: 11,
-                          color: m.mobileCard.apkAvailable
-                            ? "var(--sig-ok)"
-                            : "var(--sig-warn)",
-                        }}
-                      >
-                        {m.mobileCard.apkAvailable
-                          ? `APK listo${m.mobileCard.apkSizeBytes ? ` · ${(m.mobileCard.apkSizeBytes / (1024 * 1024)).toFixed(1)} MB` : ""}`
-                          : m.mobileCard.building
-                            ? "Compilando APK..."
-                            : "APK sin compilar"}
-                      </span>
-                    </div>
-
-                    {m.mobileCard.mobileInstallUrl ? (
-                      <div className="mobile-inline-body">
-                        {!isAndroidApp() && (
-                          <QrCodeSvg
-                            value={m.mobileCard.mobileInstallUrl}
-                            size={144}
-                            alt="QR para instalar app Android"
-                          />
-                        )}
-                        <div className="mobile-inline-meta">
-                          <div style={{ fontSize: 12.5, color: "var(--ink-2)", lineHeight: 1.45 }}>
-                            Escanea con tu Android, descarga e instala el APK y toca{" "}
-                            <strong>Abrir</strong>: entra conectado directo.
-                          </div>
-                          {m.mobileCard.tailscaleUrl && (
-                            <div
-                              className="mono"
-                              style={{ fontSize: 11, color: "var(--ink-3)", wordBreak: "break-all" }}
-                            >
-                              {m.mobileCard.tailscaleUrl}
-                            </div>
-                          )}
-                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 2 }}>
-                            <a
-                              href={m.mobileCard.mobileInstallUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="btn-primary"
-                              style={{ padding: "5px 11px", fontSize: 12, textDecoration: "none" }}
-                            >
-                              Abrir descarga
-                            </a>
-                            <button
-                              type="button"
-                              className="btn-outline"
-                              style={{ padding: "5px 10px", fontSize: 12 }}
-                              onClick={() => {
-                                void navigator.clipboard
-                                  .writeText(m.mobileCard!.mobileInstallUrl!)
-                                  .then(() => {
-                                    setCopiedCardId(m.id);
-                                    setTimeout(() => setCopiedCardId(null), 1800);
-                                  });
-                              }}
-                            >
-                              {copiedCardId === m.id ? "Copiado ✓" : "Copiar enlace"}
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-2)" }}>
-                        Activa Tailscale en esta PC (IP 100.x) para generar el QR de descarga.
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {linkedThread && (
-                  <div>
-                    <button
-                      type="button"
-                      className="btn-ghost"
-                      onClick={() => onOpenThread(linkedThread.id)}
-                      style={{
-                        padding: "6px 8px",
-                        marginLeft: -8,
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 8,
-                        fontSize: 12,
-                        maxWidth: "100%",
-                      }}
-                    >
-                      <svg
-                        width="14"
-                        height="14"
-                        viewBox="0 0 16 16"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="1.3"
-                        style={{ opacity: 0.45, flexShrink: 0 }}
-                      >
-                        <path d="M3 2v5a4 4 0 0 0 4 4h6" />
-                      </svg>
-                      <StatusIcon status={linkedThread.status} />
-                      <span
-                        style={{
-                          fontWeight: 500,
-                          color: "var(--ink-2)",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {linkedThread.title}
-                      </span>
-                    </button>
-                  </div>
-                )}
-
-                {m.followUpText && (
-                  <div className="prose-text">
-                    <RichText text={m.followUpText} />
-                  </div>
-                )}
-
-                {m.decisionCard && (
-                  <BrandedDecisionCard
-                    card={m.decisionCard}
-                    messageId={m.id}
-                    hasLinkedThread={Boolean(linkedThread)}
-                    onOpenThread={
-                      linkedThread
-                        ? () => onOpenThread(linkedThread.id)
-                        : undefined
-                    }
-                    onTrigger={() => onTriggerDecision(m.id)}
-                    onReject={() => onRejectDecision(m.id)}
-                  />
-                )}
-              </div>
-            );
-          })}
+          {messages.map((m) => (
+            <OrchestratorMessageRow
+              key={m.id}
+              m={m}
+              linkedThread={m.threadId ? threadsById.get(m.threadId) : undefined}
+              skipEnterAnim={streamedMessageIdsRef.current.has(m.id)}
+              resolvedDark={resolvedDark}
+              onOpenThread={onOpenThread}
+              onTriggerDecision={onTriggerDecision}
+              onRejectDecision={onRejectDecision}
+            />
+          ))}
 
           {(runtime.orchestratorBusy || runtime.activityLabel || streamingText) && (
             <div
@@ -658,133 +861,16 @@ export function OrchestratorPane({
       </div>
 
       {/* Bottom Floating Pill Composer + Queued Tray + Provider/Model/Effort */}
-      <div className="composer-dock">
-        <div className="composer-inner">
-          {queuedMessages.length > 0 && (
-            <div className="queue-tray msg-enter">
-              <div className="queue-tray-head mono">
-                <span>En cola ({queuedMessages.length})</span>
-              </div>
-              {queuedMessages.map((q) => (
-                <div key={q.id} className="queue-tray-item">
-                  <span className="queue-tray-text">{q.text}</span>
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    title="Quitar de la cola"
-                    style={{
-                      padding: "2px 6px",
-                      fontSize: 11,
-                      color: "var(--ink-3)",
-                      flexShrink: 0,
-                    }}
-                    onClick={() => onCancelQueuedMessage(q.id)}
-                  >
-                    ✕
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-
-          <form onSubmit={handleSubmit} className="composer-box composer-pill">
-            <input
-              type="text"
-              className="composer-input"
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              placeholder={
-                runtime.orchestratorBusy
-                  ? `Encolar siguiente mensaje para ${config.name}...`
-                  : `Envía un mensaje a ${config.name}...`
-              }
-            />
-            <button
-              type="submit"
-              aria-label="Enviar al orquestador"
-              className="btn-primary send-circle"
-            >
-              <svg
-                width="14"
-                height="14"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <line x1="12" y1="19" x2="12" y2="5" />
-                <polyline points="5 12 12 5 19 12" />
-              </svg>
-            </button>
-          </form>
-
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent:
-                !connected ||
-                config.paused ||
-                (queuedMessages.length === 0 && runtime.orchestratorQueueLength > 0)
-                  ? "space-between"
-                  : "flex-end",
-              padding: "0 8px",
-              gap: 8,
-            }}
-          >
-            {(!connected ||
-              config.paused ||
-              (queuedMessages.length === 0 && runtime.orchestratorQueueLength > 0)) && (
-              <span
-                className="mono"
-                style={{
-                  fontSize: 12,
-                  color: !connected || config.paused ? "var(--sig-warn)" : "var(--ink-3)",
-                }}
-              >
-                {!connected ? (
-                  <>
-                    reconectando daemon...
-                    {isAndroidApp() && (
-                      <>
-                        {" · "}
-                        <button
-                          type="button"
-                          onClick={() => openAndroidPairingScreen()}
-                          style={{
-                            background: "none",
-                            border: 0,
-                            padding: 0,
-                            color: "inherit",
-                            textDecoration: "underline",
-                            cursor: "pointer",
-                            font: "inherit",
-                          }}
-                        >
-                          re-vincular
-                        </button>
-                      </>
-                    )}
-                  </>
-                ) : config.paused
-                  ? "pausado (kill switch)"
-                  : `tareas en cola: ${runtime.orchestratorQueueLength}`}
-              </span>
-            )}
-
-            <PickerStrip
-              provider={config.provider}
-              model={config.model}
-              effort={config.effort}
-              catalogs={models}
-              onRefreshModels={onRefreshModels}
-              onChange={onChangeDefaults}
-            />
-          </div>
-        </div>
-      </div>
+      <OrchestratorComposer
+        config={config}
+        connected={connected}
+        models={models}
+        runtime={runtime}
+        onCancelQueuedMessage={onCancelQueuedMessage}
+        onRefreshModels={onRefreshModels}
+        onChangeDefaults={onChangeDefaults}
+        onSendMessage={onSendMessage}
+      />
     </main>
   );
-}
+});

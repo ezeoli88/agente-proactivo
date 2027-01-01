@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import type { BotMood, SphereFinish } from "@agente-proactivo/shared";
 
 interface SphereBotProps {
@@ -78,7 +78,70 @@ const FINISHES: Record<SphereFinish, FinishPalette> = {
   },
 };
 
-export function SphereBot({
+const R = 21.5;
+const SPRITE_PAD = 3;
+const SPRITE_SIZE = Math.ceil((R + SPRITE_PAD) * 2);
+
+const bodySpriteCache = new Map<string, HTMLCanvasElement>();
+
+function getStaticBodySprite(
+  finish: SphereFinish,
+  fin: FinishPalette,
+  isDarkTheme: boolean,
+  dpr: number,
+): HTMLCanvasElement | null {
+  if (fin.liquid || typeof document === "undefined") return null;
+  const key = `${finish}|${isDarkTheme ? "d" : "l"}|${dpr}`;
+  const cached = bodySpriteCache.get(key);
+  if (cached) return cached;
+
+  const off = document.createElement("canvas");
+  off.width = Math.ceil(SPRITE_SIZE * dpr);
+  off.height = Math.ceil(SPRITE_SIZE * dpr);
+  const octx = off.getContext("2d");
+  if (!octx) return null;
+
+  octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  octx.translate(SPRITE_SIZE / 2, SPRITE_SIZE / 2);
+
+  const bodyGrad = octx.createRadialGradient(-7, -9, 2, 0, 0, R + 3);
+  bodyGrad.addColorStop(0, fin.top);
+  bodyGrad.addColorStop(0.58, fin.mid);
+  bodyGrad.addColorStop(1, fin.bot);
+
+  octx.beginPath();
+  octx.arc(0, 0, R, 0, Math.PI * 2);
+  octx.fillStyle = bodyGrad;
+  octx.fill();
+
+  const bounceGrad = octx.createRadialGradient(0, R * 0.88, 1, 0, R * 0.72, R * 0.75);
+  bounceGrad.addColorStop(0, fin.bounce);
+  bounceGrad.addColorStop(1, "rgba(255,255,255,0)");
+  octx.beginPath();
+  octx.arc(0, 0, R, 0, Math.PI * 2);
+  octx.fillStyle = bounceGrad;
+  octx.fill();
+
+  const sphereStroke =
+    isDarkTheme && finish !== "porcelana"
+      ? "rgba(255, 255, 255, 0.16)"
+      : fin.stroke;
+  octx.beginPath();
+  octx.arc(0, 0, R, 0, Math.PI * 2);
+  octx.strokeStyle = sphereStroke;
+  octx.lineWidth = 1;
+  octx.stroke();
+
+  octx.beginPath();
+  octx.ellipse(-7.5, -10.2, 5.4, 2.6, -0.58, 0, Math.PI * 2);
+  octx.fillStyle = fin.rim;
+  octx.fill();
+
+  bodySpriteCache.set(key, off);
+  return off;
+}
+
+export const SphereBot = memo(function SphereBot({
   mood,
   finish,
   onActivate,
@@ -97,7 +160,7 @@ export function SphereBot({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext("2d");
+    const ctx = canvas.getContext("2d", { alpha: true });
     if (!ctx) return;
 
     const W = 112;
@@ -106,6 +169,26 @@ export function SphereBot({
     canvas.width = W * dpr;
     canvas.height = H * dpr;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // Cache bounce gradient for liquid (aurora) finish so we never reallocate it every frame
+    const auroraBounceGrad = ctx.createRadialGradient(0, R * 0.88, 1, 0, R * 0.72, R * 0.75);
+    auroraBounceGrad.addColorStop(0, FINISHES.aurora.bounce);
+    auroraBounceGrad.addColorStop(1, "rgba(255,255,255,0)");
+
+    // Track theme via MutationObserver instead of querying DOM dataset every frame
+    let isDarkTheme =
+      typeof document !== "undefined" &&
+      document.documentElement.dataset.theme === "dark";
+    const themeObs =
+      typeof MutationObserver !== "undefined" && typeof document !== "undefined"
+        ? new MutationObserver(() => {
+            isDarkTheme = document.documentElement.dataset.theme === "dark";
+          })
+        : null;
+    themeObs?.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
 
     const anim = {
       x: W / 2,
@@ -156,22 +239,51 @@ export function SphereBot({
       );
     };
 
-    const onMouseMove = (e: MouseEvent) => {
+    // Only track mouse gaze on fine-pointer (desktop) devices and cache canvas center
+    // to eliminate getBoundingClientRect() forced layout reflows on every mousemove.
+    const isFinePointer =
+      typeof window !== "undefined" &&
+      (!window.matchMedia || window.matchMedia("(pointer: fine)").matches);
+    let cachedCx = W / 2;
+    let cachedCy = H / 2;
+    let hasRect = false;
+
+    const updateRect = () => {
       const rect = canvas.getBoundingClientRect();
-      if (!rect.width) return;
-      pointerRef.current.x = Math.max(
-        -1,
-        Math.min(1, (e.clientX - (rect.left + rect.width / 2)) / 320),
-      );
-      pointerRef.current.y = Math.max(
-        -1,
-        Math.min(1, (e.clientY - (rect.top + rect.height / 2)) / 240),
-      );
+      if (rect.width > 0) {
+        cachedCx = rect.left + rect.width / 2;
+        cachedCy = rect.top + rect.height / 2;
+        hasRect = true;
+      }
     };
-    window.addEventListener("mousemove", onMouseMove);
+
+    let lastMouseAt = 0;
+    const onMouseMove = (e: MouseEvent) => {
+      const now = e.timeStamp;
+      if (now - lastMouseAt < 32) return;
+      lastMouseAt = now;
+      if (!hasRect) updateRect();
+      if (!hasRect) return;
+      pointerRef.current.x = Math.max(-1, Math.min(1, (e.clientX - cachedCx) / 320));
+      pointerRef.current.y = Math.max(-1, Math.min(1, (e.clientY - cachedCy) / 240));
+    };
+
+    let resizeObs: ResizeObserver | null = null;
+    if (isFinePointer) {
+      updateRect();
+      window.addEventListener("mousemove", onMouseMove, { passive: true });
+      window.addEventListener("resize", updateRect, { passive: true });
+      if (typeof ResizeObserver !== "undefined") {
+        resizeObs = new ResizeObserver(updateRect);
+        resizeObs.observe(canvas);
+      }
+    }
 
     let raf = 0;
+    let running = false;
+    let isInViewport = true;
     let prevNow = performance.now();
+    let lastDrawNow = 0;
     const startTime = performance.now();
 
     const drawOrbitHalf = (
@@ -215,11 +327,30 @@ export function SphereBot({
     };
 
     const frame = (now: number) => {
-      const dt = Math.min(0.05, (now - prevNow) / 1000);
+      if (!running) return;
+      const m = moodRef.current;
+      const isActiveMotion =
+        m !== "idle" && m !== "paused" ||
+        anim.blinkProgress > 0 ||
+        anim.pokeSmileTimer > 0 ||
+        Math.abs(anim.pokeY) > 0.15 ||
+        Math.abs(anim.pokeVy) > 1.5 ||
+        anim.sparks.length > 0 ||
+        anim.burst.length > 0;
+
+      // Adaptive cadence: 30fps on calm idle/paused, 60fps cap on active animations (never 120fps)
+      const minInterval = isActiveMotion ? 16 : 33;
+      if (lastDrawNow > 0 && now - lastDrawNow < minInterval - 1) {
+        raf = requestAnimationFrame(frame);
+        return;
+      }
+      lastDrawNow = now;
+
+      const dt = Math.min(0.05, Math.max(0.001, (now - prevNow) / 1000));
       prevNow = now;
       const t = (now - startTime) / 1000;
-      const m = moodRef.current;
-      const fin = FINISHES[finishRef.current] ?? FINISHES.obsidiana;
+      const finishId = finishRef.current;
+      const fin = FINISHES[finishId] ?? FINISHES.obsidiana;
       const ptr = pointerRef.current;
 
       if (m !== anim.lastMood) {
@@ -364,25 +495,17 @@ export function SphereBot({
 
       const drawX = anim.x;
       const drawY = anim.y + anim.pokeY;
-      const R = 21.5;
 
       ctx.clearRect(0, 0, W, H);
 
-      const isDarkTheme =
-        typeof document !== "undefined" &&
-        document.documentElement.dataset.theme === "dark";
       const orbitColor =
-        isDarkTheme && finishRef.current !== "aurora"
+        isDarkTheme && finishId !== "aurora"
           ? "rgba(244, 244, 245, 0.3)"
           : fin.orbit;
       const pearlColor =
-        isDarkTheme && finishRef.current !== "aurora"
+        isDarkTheme && finishId !== "aurora"
           ? "#e4e4e7"
           : fin.pearl;
-      const sphereStroke =
-        isDarkTheme && finishRef.current !== "porcelana"
-          ? "rgba(255, 255, 255, 0.16)"
-          : fin.stroke;
 
       // 1. Dynamic contact shadow
       const heightAboveFloor = Math.max(0, 46 - drawY);
@@ -425,25 +548,28 @@ export function SphereBot({
         ctx.fill();
       }
 
-      // 4. Sculpted Sphere Body
+      // 4. Sculpted Sphere Body (offscreen cached sprite for static finishes)
       ctx.save();
       ctx.translate(drawX, drawY);
       ctx.rotate(anim.tilt);
       ctx.scale(anim.scaleX, anim.scaleY);
 
-      const gxShift = fin.liquid ? Math.sin(t * 2.2) * 5 : 0;
-      const gyShift = fin.liquid ? Math.cos(t * 1.8) * 4 : 0;
-      const bodyGrad = ctx.createRadialGradient(-7 + gxShift, -9 + gyShift, 2, 0, 0, R + 3);
-      bodyGrad.addColorStop(0, fin.top);
-      bodyGrad.addColorStop(0.58, fin.mid);
-      bodyGrad.addColorStop(1, fin.bot);
+      const sprite = getStaticBodySprite(finishId, fin, isDarkTheme, dpr);
+      if (sprite) {
+        ctx.drawImage(sprite, -SPRITE_SIZE / 2, -SPRITE_SIZE / 2, SPRITE_SIZE, SPRITE_SIZE);
+      } else {
+        const gxShift = Math.sin(t * 2.2) * 5;
+        const gyShift = Math.cos(t * 1.8) * 4;
+        const bodyGrad = ctx.createRadialGradient(-7 + gxShift, -9 + gyShift, 2, 0, 0, R + 3);
+        bodyGrad.addColorStop(0, fin.top);
+        bodyGrad.addColorStop(0.58, fin.mid);
+        bodyGrad.addColorStop(1, fin.bot);
 
-      ctx.beginPath();
-      ctx.arc(0, 0, R, 0, Math.PI * 2);
-      ctx.fillStyle = bodyGrad;
-      ctx.fill();
+        ctx.beginPath();
+        ctx.arc(0, 0, R, 0, Math.PI * 2);
+        ctx.fillStyle = bodyGrad;
+        ctx.fill();
 
-      if (fin.liquid) {
         ctx.save();
         ctx.beginPath();
         ctx.arc(0, 0, R, 0, Math.PI * 2);
@@ -461,26 +587,23 @@ export function SphereBot({
         ctx.fillStyle = "rgba(255, 255, 255, 0.24)";
         ctx.fill();
         ctx.restore();
+
+        ctx.beginPath();
+        ctx.arc(0, 0, R, 0, Math.PI * 2);
+        ctx.fillStyle = auroraBounceGrad;
+        ctx.fill();
+
+        ctx.beginPath();
+        ctx.arc(0, 0, R, 0, Math.PI * 2);
+        ctx.strokeStyle = isDarkTheme ? "rgba(255, 255, 255, 0.16)" : fin.stroke;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.ellipse(-7.5, -10.2, 5.4, 2.6, -0.58, 0, Math.PI * 2);
+        ctx.fillStyle = fin.rim;
+        ctx.fill();
       }
-
-      const bounceGrad = ctx.createRadialGradient(0, R * 0.88, 1, 0, R * 0.72, R * 0.75);
-      bounceGrad.addColorStop(0, fin.bounce);
-      bounceGrad.addColorStop(1, "rgba(255,255,255,0)");
-      ctx.beginPath();
-      ctx.arc(0, 0, R, 0, Math.PI * 2);
-      ctx.fillStyle = bounceGrad;
-      ctx.fill();
-
-      ctx.beginPath();
-      ctx.arc(0, 0, R, 0, Math.PI * 2);
-      ctx.strokeStyle = sphereStroke;
-      ctx.lineWidth = 1;
-      ctx.stroke();
-
-      ctx.beginPath();
-      ctx.ellipse(-7.5, -10.2, 5.4, 2.6, -0.58, 0, Math.PI * 2);
-      ctx.fillStyle = fin.rim;
-      ctx.fill();
 
       // 5. Face Features
       const fx = anim.gazeX;
@@ -609,11 +732,47 @@ export function SphereBot({
       raf = requestAnimationFrame(frame);
     };
 
-    raf = requestAnimationFrame(frame);
+    const syncLoop = () => {
+      const shouldRun = isInViewport && (typeof document === "undefined" || !document.hidden);
+      if (shouldRun && !running) {
+        running = true;
+        prevNow = performance.now();
+        lastDrawNow = 0;
+        raf = requestAnimationFrame(frame);
+      } else if (!shouldRun && running) {
+        running = false;
+        cancelAnimationFrame(raf);
+      }
+    };
+
+    const onVisibility = () => syncLoop();
+    document.addEventListener("visibilitychange", onVisibility);
+
+    let io: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== "undefined") {
+      io = new IntersectionObserver(
+        (entries) => {
+          isInViewport = entries[0]?.isIntersecting ?? true;
+          syncLoop();
+        },
+        { threshold: 0.01 },
+      );
+      io.observe(canvas);
+    }
+
+    syncLoop();
 
     return () => {
+      running = false;
       cancelAnimationFrame(raf);
-      window.removeEventListener("mousemove", onMouseMove);
+      document.removeEventListener("visibilitychange", onVisibility);
+      io?.disconnect();
+      themeObs?.disconnect();
+      resizeObs?.disconnect();
+      if (isFinePointer) {
+        window.removeEventListener("mousemove", onMouseMove);
+        window.removeEventListener("resize", updateRect);
+      }
     };
   }, []);
 
@@ -640,4 +799,4 @@ export function SphereBot({
       />
     </button>
   );
-}
+});

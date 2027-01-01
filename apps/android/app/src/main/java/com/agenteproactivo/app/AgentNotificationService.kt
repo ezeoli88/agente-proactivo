@@ -5,6 +5,9 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.IBinder
 import androidx.core.content.ContextCompat
@@ -20,6 +23,11 @@ import java.util.concurrent.atomic.AtomicReference
  * Lightweight background foreground service that keeps an SSE stream open to the
  * Windows daemon over Tailscale (`/api/notifications/stream?since=<id>`), delivering
  * scheduled task, reminder, calendar, Gmail, and PR notifications even when the app UI is closed.
+ *
+ * Battery-optimized:
+ * - Pauses reconnect polling while offline and wakes immediately via ConnectivityManager.NetworkCallback
+ * - Uses 45s daemon heartbeat / 105s readTimeout to minimize radio wakeups
+ * - Deduplicates foreground notification status updates to avoid redundant Binder IPC
  */
 class AgentNotificationService : Service() {
 
@@ -43,17 +51,22 @@ class AgentNotificationService : Service() {
 
     private val running = AtomicBoolean(false)
     private val activeConn = AtomicReference<HttpURLConnection?>(null)
+    private val wakeLockMonitor = Object()
+    @Volatile
+    private var lastStatusText: String? = null
     private var workerThread: Thread? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         NotificationHelper.ensureChannels(this)
+        registerNetworkCallback()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForegroundCompat("Conectando con tu PC…")
+        startForegroundCompat(lastStatusText ?: "Conectando con tu PC…")
 
         val (url, _) = NotificationHelper.loadPairingConfig(this)
         if (url.isBlank()) {
@@ -63,6 +76,7 @@ class AgentNotificationService : Service() {
 
         if (intent?.action == ACTION_RECONNECT) {
             disconnectCurrent()
+            wakeWorker()
         }
 
         ensureWorkerStarted()
@@ -71,13 +85,59 @@ class AgentNotificationService : Service() {
 
     override fun onDestroy() {
         running.set(false)
+        unregisterNetworkCallback()
         disconnectCurrent()
+        wakeWorker()
         workerThread?.interrupt()
         workerThread = null
         super.onDestroy()
     }
 
+    private fun registerNetworkCallback() {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    wakeWorker()
+                }
+            }
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        } catch (_: Exception) {
+            // Best-effort; falls back to timed backoff
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.unregisterNetworkCallback(cb)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun hasActiveNetwork(): Boolean {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+            val net = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun wakeWorker() {
+        synchronized(wakeLockMonitor) {
+            wakeLockMonitor.notifyAll()
+        }
+    }
+
     private fun startForegroundCompat(statusText: String) {
+        lastStatusText = statusText
         val notif = NotificationHelper.buildBackgroundStatusNotification(this, statusText)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
@@ -91,6 +151,8 @@ class AgentNotificationService : Service() {
     }
 
     private fun updateStatus(statusText: String) {
+        if (statusText == lastStatusText) return
+        lastStatusText = statusText
         try {
             val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             mgr.notify(
@@ -127,6 +189,13 @@ class AgentNotificationService : Service() {
                 break
             }
 
+            if (!hasActiveNetwork()) {
+                updateStatus("Sin red · esperando conexión…")
+                waitQuiet(60_000L)
+                backoffMs = 3_000L
+                continue
+            }
+
             try {
                 // On first launch, seed lastNotifiedId to daemon's current latestId
                 // so installing the app does not replay old historical notifications.
@@ -138,8 +207,8 @@ class AgentNotificationService : Service() {
                 val streamUrl = "$baseUrl/api/notifications/stream?since=$since"
                 val conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
-                    connectTimeout = 12_000
-                    readTimeout = 65_000
+                    connectTimeout = 10_000
+                    readTimeout = 105_000
                     setRequestProperty("Accept", "text/event-stream")
                     setRequestProperty("X-Agente-Surface", "android")
                     if (token.isNotBlank()) {
@@ -156,17 +225,17 @@ class AgentNotificationService : Service() {
                         if (code == 401 || code == 403) "Token inválido · re-vinculá la app"
                         else "Esperando PC (HTTP $code)…",
                     )
-                    sleepQuiet(backoffMs)
-                    backoffMs = minOf(30_000L, backoffMs * 2)
+                    waitQuiet(backoffMs)
+                    backoffMs = minOf(60_000L, backoffMs * 2)
                     continue
                 }
 
                 backoffMs = 3_000L
                 updateStatus("Escuchando avisos de tu PC")
 
-                BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8), 4096).use { reader ->
                     var currentEvent = ""
-                    val dataBuilder = StringBuilder()
+                    val dataBuilder = StringBuilder(256)
 
                     while (running.get() && !Thread.currentThread().isInterrupted) {
                         val line = reader.readLine() ?: break
@@ -198,8 +267,8 @@ class AgentNotificationService : Service() {
             }
 
             if (running.get()) {
-                sleepQuiet(backoffMs)
-                backoffMs = minOf(25_000L, backoffMs * 2)
+                waitQuiet(backoffMs)
+                backoffMs = minOf(60_000L, backoffMs * 2)
             }
         }
     }
@@ -209,8 +278,8 @@ class AgentNotificationService : Service() {
         try {
             conn = (URL("$baseUrl/api/notifications?since=0&limit=1").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 10_000
-                readTimeout = 10_000
+                connectTimeout = 8_000
+                readTimeout = 8_000
                 setRequestProperty("X-Agente-Surface", "android")
                 if (token.isNotBlank()) {
                     setRequestProperty("Authorization", "Bearer $token")
@@ -246,17 +315,20 @@ class AgentNotificationService : Service() {
                     title.ifEmpty { "Agente Proactivo" },
                     body,
                     id,
+                    obj.optJSONObject("interaction"),
                 )
             }
         } catch (_: Exception) {
         }
     }
 
-    private fun sleepQuiet(ms: Long) {
-        try {
-            Thread.sleep(ms)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
+    private fun waitQuiet(ms: Long) {
+        synchronized(wakeLockMonitor) {
+            try {
+                wakeLockMonitor.wait(ms)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
         }
     }
 }

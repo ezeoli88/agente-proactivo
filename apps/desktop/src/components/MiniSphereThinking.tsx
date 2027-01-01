@@ -1,3 +1,4 @@
+import { memo } from "react";
 import type { SphereFinish } from "@agente-proactivo/shared";
 
 interface MiniPalette {
@@ -53,7 +54,7 @@ const PALETTES: Record<SphereFinish, MiniPalette> = {
  * Compact animated principal-agent thinking avatar shown inline in the chat
  * while the orchestrator model is reasoning (no verbose step internals).
  */
-export function MiniSphereThinking({
+export const MiniSphereThinking = memo(function MiniSphereThinking({
   finish,
   name,
   label,
@@ -133,4 +134,4 @@ export function MiniSphereThinking({
       <span className="thinking-label">{statusText}</span>
     </div>
   );
-}
+});

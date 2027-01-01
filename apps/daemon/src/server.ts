@@ -1,6 +1,8 @@
 import { existsSync } from "node:fs";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
+import { planDay } from "./runtime/planning";
+import {report,performanceSettings} from "./runtime/performance";
 import {
   isConnectorId,
   isConnectorTransport,
@@ -36,6 +38,8 @@ import type { GitHubPoller } from "./github/poller";
 import type { DreamingEngine } from "./memory/dreaming";
 import { isMemoryFileName, type MemoryStore } from "./memory/store";
 import type { Orchestrator } from "./orchestrator";
+import { simulate, validateRule } from "./runtime/proactivity";
+import { randomUUID } from "node:crypto";
 import type { ModelRegistry } from "./runner/models";
 import {
   computeNextCronRun,
@@ -231,7 +235,7 @@ function renderMobileInstallHtml(params: {
         <ellipse cx="35" cy="28" rx="2.7" ry="4.5" fill="#fafaf9" />
       </svg>
       <h1>${escapeHtml(params.botName)} para Android</h1>
-      <p>Descargá e instalá la app nativa. Ya viene vinculada automáticamente con tu PC por Tailscale.</p>
+      <p>Descargá e instalá la app nativa para conectarte a tu PC por Tailscale.</p>
     </div>
 
     <div class="step">
@@ -239,15 +243,15 @@ function renderMobileInstallHtml(params: {
       ${
         params.apkAvailable
           ? `<a class="btn btn-primary" href="${downloadUrl}">Descargar APK${sizeLabel ? ` (${sizeLabel})` : ""}</a>
-             <div class="hint">Al terminar, abrí el archivo, tocá <strong>Instalar</strong> y luego <strong>Abrir</strong>. Entra directo a tu chat sin volver a escanear ningún QR.</div>`
+             <div class="hint">Tocá el APK y elegí <strong>Instalar</strong>. Si te pide vinculación, volvé a esta página y usá el enlace de abajo.</div>`
           : `<span class="btn btn-disabled">APK aún no compilado</span>
              <div class="hint">Ejecutá <code>bun run build:android</code> en tu PC para generar el APK.</div>`
       }
     </div>
 
     <details class="step">
-      <summary class="step-title" style="cursor:pointer">¿Ya tenías la app instalada o rotaste el token?</summary>
-      <a class="btn btn-outline" href="${pairDeepLink}">Re-vincular app instalada</a>
+      <summary class="step-title" style="cursor:pointer">Vincular la app instalada o actualizar el token</summary>
+      <a class="btn btn-outline" href="${pairDeepLink}">Vincular app instalada</a>
       <div class="mono">${escapeHtml(params.baseUrl)}</div>
       <button type="button" class="btn btn-outline" id="copyBtn">Copiar JSON de conexión</button>
     </details>
@@ -268,7 +272,13 @@ function renderMobileInstallHtml(params: {
 </html>`;
 }
 
-export function createSnapshot(deps: ServerDeps): DaemonSnapshot {
+export const trustedSurface = (origin?: string | null) =>
+  !origin ||
+  /^(?:https?:\/\/(?:localhost|127\.0\.0\.1|tauri\.localhost|appassets\.androidplatform\.net)(?::\d+)?|tauri:\/\/localhost)$/.test(
+    origin,
+  );
+
+export function createSnapshot(deps: ServerDeps, includePreferences = true): DaemonSnapshot {
   const config = deps.store.getConfig();
   return {
     config,
@@ -280,6 +290,9 @@ export function createSnapshot(deps: ServerDeps): DaemonSnapshot {
     watched: deps.store.listWatched(),
     goals: deps.store.listGoals(),
     tasks: deps.store.listTasks(),
+    proactivity: deps.orchestrator.proactivity.snapshot(),
+    preferences: includePreferences ? deps.store.preferences.snapshot() : undefined,
+    missions: deps.orchestrator.missions.list(),
     schedules: deps.store.listSchedules(),
     memory: deps.memory.listFiles(),
     connectors: deps.store.listConnectors(),
@@ -308,6 +321,37 @@ export function createHttpApp(deps: ServerDeps): Hono {
       allowHeaders: ["Content-Type", "Authorization", "X-Agente-Surface"],
     }),
   );
+
+  app.use("/api/*", async (c, next) => {
+    await next();
+    const path = c.req.path;
+    if (
+      path === "/api/notifications/stream" ||
+      c.res.headers.has("Content-Encoding") ||
+      !c.req.header("accept-encoding")?.includes("gzip")
+    ) {
+      return;
+    }
+    const contentType = c.res.headers.get("Content-Type") ?? "";
+    if (!contentType.includes("application/json")) return;
+    const raw = new Uint8Array(await c.res.arrayBuffer());
+    if (raw.byteLength < 1024) {
+      c.res = new Response(raw, {
+        status: c.res.status,
+        headers: c.res.headers,
+      });
+      return;
+    }
+    const compressed = Bun.gzipSync(raw);
+    const headers = new Headers(c.res.headers);
+    headers.set("Content-Encoding", "gzip");
+    headers.set("Vary", "Accept-Encoding");
+    headers.set("Content-Length", String(compressed.byteLength));
+    c.res = new Response(compressed, {
+      status: c.res.status,
+      headers,
+    });
+  });
 
   // Protect non-loopback requests (Android over Tailscale) with Bearer token
   app.use("/api/*", async (c, next) => {
@@ -407,15 +451,208 @@ export function createHttpApp(deps: ServerDeps): Hono {
     }),
   );
 
-  app.get("/api/snapshot", (c) => c.json(createSnapshot(deps)));
+  app.get("/api/snapshot", (c) => c.json(createSnapshot(deps, trustedSurface(c.req.header("origin")))));
+
+  const missions = deps.orchestrator.missions;
+  app.use("/api/preferences", async (c, next) => {
+    if (!trustedSurface(c.req.header("origin")))
+      return c.json({ error: "Origen no permitido." }, 403);
+    await next();
+  });
+  app.get("/api/preferences", (c) => c.json(deps.store.preferences.snapshot()));
+  app.post("/api/preferences", async (c) => {
+    try {
+      return c.json(deps.store.preferences.change(await c.req.json()));
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Preferencia inválida." }, 400);
+    }
+  });
+  app.use("/api/missions/*", async (c, next) => {
+    if (c.req.method !== "GET" && !trustedSurface(c.req.header("origin")))
+      return c.json({ error: "Origen no permitido para operar misiones." }, 403);
+    await next();
+  });
+  app.get("/api/missions/:id/solutions", (c) => {
+    try {
+      const m = missions.get(c.req.param("id"));
+      return c.json(m.repo && m.watchId ? missions.deliveries.solutions.list(m.repo) : []);
+    } catch {
+      return c.json({ error: "Misión no encontrada." }, 404);
+    }
+  });
+  app.delete("/api/missions/:id/solutions/:solution", (c) => {
+    try {
+      const m = missions.get(c.req.param("id"));
+      if (
+        m.repo &&
+        m.watchId &&
+        missions.deliveries.solutions.forget(m.repo, c.req.param("solution"))
+      )
+        return c.json({ ok: true });
+    } catch {}
+    return c.json({ error: "Solución no encontrada." }, 404);
+  });
+  app.post("/api/missions/:id/delivery", async (c) => {
+    try {
+      const request=await c.req.json();
+      return c.json(missions.deliveries.start(c.req.param("id"),request),202);
+    } catch(err) {
+      return c.json({error:err instanceof Error?err.message:"Entrega inválida."},409);
+    }
+  });
+  app.get("/api/missions", (c) => c.json(missions.list()));
+  app.post("/api/missions/sequence", async (c) => {
+    try {
+      return c.json(missions.createSequence(await c.req.json()), 201);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Secuencia inválida." }, 400);
+    }
+  });
+  app.get("/api/planning/day", (c) => {
+    try {
+      return c.json(planDay(deps.store, Number(c.req.query("offset") ?? 0)));
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Día inválido." }, 400);
+    }
+  });
+  app.post("/api/planning/day", async (c) => {
+    if (!trustedSurface(c.req.header("origin")))
+      return c.json({ error: "Origen no permitido." }, 403);
+    try {
+      return c.json(
+        planDay(deps.store, Number(c.req.query("offset") ?? 0), new Date(), await c.req.json()),
+      );
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Plan inválido." }, 400);
+    }
+  });
+  app.get("/api/performance", (c) => {
+    try {
+      return c.json(report(deps.store, Number(c.req.query("days") ?? 7)));
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Período inválido." }, 400);
+    }
+  });
+  app.post("/api/performance", async (c) => {
+    if (!trustedSurface(c.req.header("origin")))
+      return c.json({ error: "Origen no permitido." }, 403);
+    try {
+      const days = Number(c.req.query("days") ?? 7);
+      if (![1, 7, 30].includes(days)) throw new Error("Período inválido.");
+      performanceSettings(deps.store, await c.req.json());
+      return c.json(report(deps.store, days));
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Ajustes inválidos." }, 400);
+    }
+  });
+  app.post("/api/missions", async (c) => {
+    try {
+      return c.json(missions.create(await c.req.json()), 201);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Misión inválida." }, 400);
+    }
+  });
+  app.post("/api/missions/:id", async (c) => {
+    try {
+      const body = await c.req.json();
+      return c.json(missions.control(c.req.param("id"), body.action, body));
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Acción inválida." }, 400);
+    }
+  });
+
+  const proactive = deps.orchestrator.proactivity;
+  app.post("/api/proactivity/opportunities/scan", (c) => {
+    proactive.opportunities.scan(new Date(), true);
+    return c.json(proactive.opportunities.list());
+  });
+  app.post("/api/proactivity/opportunities/:id", async (c) => {
+    try {
+      const { action } = await c.req.json();
+      return c.json(proactive.opportunities.decide(c.req.param("id"), action));
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Oportunidad inválida." }, 400);
+    }
+  });
+  app.get("/api/proactivity", (c) => c.json(proactive.snapshot()));
+  app.post("/api/proactivity/rules/simulate", async (c) => {
+    try {
+      const { rule, title, detail } = await c.req.json();
+      if (typeof title !== "string" || !title.trim())
+        throw new Error("Escribí un evento de prueba.");
+      return c.json(
+        simulate(validateRule(rule), { title, detail: typeof detail === "string" ? detail : "" }),
+      );
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Simulación inválida." }, 400);
+    }
+  });
+  app.post("/api/proactivity/rules", async (c) => {
+    if (!trustedSurface(c.req.header("origin"))) return c.json({error:"Origen no permitido."},403);
+    try {
+      const body = await c.req.json();
+      const id = proactive.saveRule(
+        body,
+        body.enabled === true,
+        typeof body.id === "string" ? body.id : undefined,
+      );
+      return c.json({ id });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Regla inválida." }, 400);
+    }
+  });
+  app.delete("/api/proactivity/rules/:id", (c) => {
+    proactive.removeRule(c.req.param("id"));
+    return c.json({ ok: true });
+  });
+  app.patch("/api/proactivity/focus", async (c) => {
+    try {
+      const patch = await c.req.json();
+      proactive.attention.configure(patch, patch.reset === true);
+      return c.json(proactive.attention.settings);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Configuración inválida." }, 400);
+    }
+  });
+  app.post("/api/proactivity/commitments", async (c) => {
+    try {
+      const body = await c.req.json();
+      if (typeof body.title !== "string" || !["promise", "waiting"].includes(body.kind))
+        throw new Error("Compromiso inválido.");
+      const id = proactive.commitments.add(
+        {
+          title: body.title,
+          kind: body.kind,
+          sourceRef: `manual:${randomUUID()}`,
+          origin: "manual",
+          dueAt: body.dueAt,
+        },
+        true,
+      );
+      return c.json({ id });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Compromiso inválido." }, 400);
+    }
+  });
+  app.post("/api/proactivity/commitments/:id", async (c) => {
+    try {
+      const { operation, dueAt } = await c.req.json();
+      proactive.commitments.update(c.req.param("id"), operation, dueAt);
+      return c.json({ ok: true });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Operación inválida." }, 400);
+    }
+  });
 
   app.patch("/api/config", async (c) => {
     const patch = (await c.req.json()) as Partial<BotConfig>;
     const updated = deps.store.updateConfig(patch);
+    if (patch.paused === true) missions.pauseAll();
+    const remote = buildRemoteAccessInfo(updated, deps.runtime.port, deps.runtime.apkPath);
     deps.events.emit({ type: "config.updated", data: updated });
     deps.events.emit({
       type: "remote.updated",
-      data: buildRemoteAccessInfo(updated, deps.runtime.port, deps.runtime.apkPath),
+      data: remote,
     });
     deps.events.emit({
       type: "mood.changed",
@@ -424,7 +661,7 @@ export function createHttpApp(deps: ServerDeps): Hono {
     deps.orchestrator.emitRuntimeState();
     return c.json({
       config: updated,
-      remote: buildRemoteAccessInfo(updated, deps.runtime.port, deps.runtime.apkPath),
+      remote,
     });
   });
 
@@ -579,10 +816,16 @@ export function createHttpApp(deps: ServerDeps): Hono {
       priority:
         body.priority && isTaskPriority(body.priority)
           ? body.priority
-          : "normal",
+          : undefined,
       dueAt,
       source: "user",
     });
+    if (
+      body.priority === created.priority &&
+      trustedSurface(c.req.header("origin")) &&
+      !deps.store.getConfig().paused
+    )
+      deps.store.preferences.observePriority(created);
     deps.events.emit({ type: "tasks.updated", data: deps.store.listTasks() });
     return c.json(created, 201);
   });
@@ -602,6 +845,7 @@ export function createHttpApp(deps: ServerDeps): Hono {
         : body.dueAt === null || body.dueAt.trim() === ""
           ? null
           : resolveRelativeOrIsoTime(body.dueAt) ?? body.dueAt.trim();
+    const prior = deps.store.getTask(c.req.param("id"));
     const updated = deps.store.updateTask(c.req.param("id"), {
       title: body.title,
       notes: body.notes,
@@ -614,6 +858,13 @@ export function createHttpApp(deps: ServerDeps): Hono {
       dueAt,
     });
     if (!updated) return c.json({ error: "Pendiente no encontrado" }, 404);
+    if (
+      body.priority === updated.priority &&
+      prior?.priority !== updated.priority &&
+      trustedSurface(c.req.header("origin")) &&
+      !deps.store.getConfig().paused
+    )
+      deps.store.preferences.observePriority(updated);
     deps.events.emit({ type: "tasks.updated", data: deps.store.listTasks() });
     return c.json(updated);
   });
@@ -848,6 +1099,35 @@ export function createHttpApp(deps: ServerDeps): Hono {
 
   // ==================== PERSISTED NOTIFICATIONS & SSE STREAM ====================
 
+  app.post("/api/notifications/:id/details", async (c) => {
+    const { key } = await c.req.json();
+    const detail = proactive.attention.details(Number(c.req.param("id")), key);
+    if (!detail) return c.json({ error: "Aviso vencido o de otro dispositivo." }, 404);
+    return c.json(detail);
+  });
+  app.post("/api/notifications/:id/action", async (c) => {
+    try {
+      const { key, action } = await c.req.json();
+      await deps.orchestrator.actOnNotification(Number(c.req.param("id")), key, action);
+      return c.json({ ok: true });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : "No se pudo realizar la acción." },
+        409,
+      );
+    }
+  });
+  app.post("/api/notifications/:id/feedback", async (c) => {
+    try {
+      const { value } = await c.req.json();
+      if (value !== "useful" && value !== "later") throw new Error("Valoración inválida.");
+      proactive.attention.feedback(Number(c.req.param("id")), value);
+      return c.json({ ok: true });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Aviso inválido." }, 400);
+    }
+  });
+
   app.get("/api/notifications", (c) => {
     const since = Number(c.req.query("since") || 0);
     const limit = Number(c.req.query("limit") || 40);
@@ -913,7 +1193,7 @@ export function createHttpApp(deps: ServerDeps): Hono {
 
         keepalive = setInterval(() => {
           sendFrame(": keepalive\n\n");
-        }, 25_000);
+        }, 45_000);
 
         c.req.raw.signal?.addEventListener(
           "abort",
@@ -1186,6 +1466,7 @@ export function createHttpApp(deps: ServerDeps): Hono {
     const result = await deps.orchestrator.handleOrchestratorMessage(text, {
       surface,
       wait,
+      learnPreferences: trustedSurface(c.req.header("origin")),
     });
     return c.json(result, 201);
   });
@@ -1224,6 +1505,7 @@ export function createHttpApp(deps: ServerDeps): Hono {
 
   app.patch("/api/threads/:id", async (c) => {
     const id = c.req.param("id");
+    if (missions.owns(id)) return c.json({ error: "La misión está usando este hilo." }, 409);
     const body = (await c.req.json()) as {
       provider?: ProviderId;
       model?: string;
@@ -1265,6 +1547,7 @@ export function createHttpApp(deps: ServerDeps): Hono {
   });
 
   app.post("/api/threads/:id/cancel", (c) => {
+    if (!missions.canStop(c.req.param("id"))) return c.json({ error: "El intento ya finalizó." }, 409);
     const updated = deps.orchestrator.cancelThread(c.req.param("id"));
     if (!updated) return c.json({ error: "Hilo no encontrado" }, 404);
     return c.json(updated);

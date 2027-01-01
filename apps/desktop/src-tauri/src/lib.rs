@@ -5,13 +5,14 @@ use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, WindowEvent};
+mod sphere;
 
 struct DaemonState(Mutex<Option<Child>>);
 
 fn daemon_is_running(port: u16) -> bool {
     TcpStream::connect_timeout(
         &format!("127.0.0.1:{}", port).parse().unwrap(),
-        Duration::from_millis(250),
+        Duration::from_millis(80),
     )
     .is_ok()
 }
@@ -19,14 +20,28 @@ fn daemon_is_running(port: u16) -> bool {
 /// Spawns the local Bun daemon silently in the background when not already running.
 /// Uses Win32 CREATE_NO_WINDOW on Windows so no console window flashes on startup.
 fn maybe_spawn_daemon() -> Option<Child> {
-    if daemon_is_running(3742) {
+    let port = std::env::var("AGENTE_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3742);
+    if daemon_is_running(port) {
         return None;
     }
 
     let mut cmd = Command::new("bun");
-    cmd.args(["run", "--cwd", "../daemon", "start"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    // An executable opened from Explorer has a different cwd than 'bun run dev:desktop'.
+    let sibling = std::env::current_exe().ok().and_then(|exe| {
+        let desktop = exe.ancestors().nth(4)?;
+        let daemon = desktop.parent()?.join("daemon");
+        (desktop.ends_with("apps/desktop") && daemon.join("src/index.ts").is_file())
+            .then_some(daemon)
+    });
+    if let Some(dir) = sibling {
+        cmd.current_dir(dir).args(["run", "src/index.ts"]);
+    } else {
+        cmd.args(["run", "--cwd", "../daemon", "start"]);
+    }
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
 
     #[cfg(target_os = "windows")]
     {
@@ -52,11 +67,38 @@ fn shutdown_daemon(app: &tauri::AppHandle) {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
-        .manage(DaemonState(Mutex::new(maybe_spawn_daemon())))
+        .manage(DaemonState(Mutex::new(None)))
+        .manage(sphere::Drops::default())
+        .invoke_handler(tauri::generate_handler![
+            sphere::sphere_visible,
+            sphere::set_sphere_visible,
+            sphere::sphere_panel,
+            sphere::sphere_main,
+            sphere::sphere_text,
+        ])
         .setup(|app| {
+            // Spawn/check the Bun daemon asynchronously so window creation never stalls on TCP connect
+            let daemon_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                if let Some(child) = maybe_spawn_daemon() {
+                    if let Some(state) = daemon_handle.try_state::<DaemonState>() {
+                        if let Ok(mut guard) = state.0.lock() {
+                            *guard = Some(child);
+                        }
+                    }
+                }
+            });
+            sphere::restore(app.handle());
             let show_item = MenuItem::with_id(app, "show", "Abrir", true, None::<&str>)?;
+            let sphere_item = MenuItem::with_id(
+                app,
+                "sphere",
+                "Mostrar u ocultar esfera",
+                true,
+                None::<&str>,
+            )?;
             let quit_item = MenuItem::with_id(app, "quit", "Salir", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+            let menu = Menu::with_items(app, &[&show_item, &sphere_item, &quit_item])?;
 
             let mut tray = TrayIconBuilder::new()
                 .menu(&menu)
@@ -68,6 +110,7 @@ pub fn run() {
                             let _ = window.set_focus();
                         }
                     }
+                    "sphere" => sphere::toggle(app),
                     "quit" => {
                         shutdown_daemon(app);
                         app.exit(0);
@@ -101,6 +144,10 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "sphere" {
+                sphere::handle_event(window, event);
+                return;
+            }
             // Keep watching GitHub repos in the Windows System Tray when closing the window
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let _ = window.hide();

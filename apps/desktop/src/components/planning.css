@@ -1,0 +1,237 @@
+.kp {
+  width: min(610px, calc(100vw - 22px));
+  max-width: none;
+  max-height: 87dvh;
+  margin: auto;
+  padding: 0;
+  overflow: auto;
+  background: var(--bg-elevated);
+  border: 1px solid var(--hairline-strong);
+  border-radius: 20px;
+  color: var(--ink-1);
+  box-shadow: var(--shadow-popover);
+  font: 13px/1.5 var(--font-sans);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.kp::backdrop {
+  background: var(--backdrop);
+  backdrop-filter: blur(4px);
+}
+.kp header,
+.kp nav,
+.kp-row,
+.kp-launch {
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.kp header {
+  position: sticky;
+  top: 0;
+  justify-content: space-between;
+  background: var(--bg-elevated);
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--hairline);
+  z-index: 1;
+}
+.kp :is(button, input),
+.kp-launch button {
+  font: inherit;
+  color: inherit;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 9px;
+  background: var(--bg-rail);
+  padding: 6px 10px;
+  min-height: 33px;
+}
+.kp button,
+.kp-launch button {
+  cursor: pointer;
+  font-weight: 500;
+}
+.kp button:hover,
+.kp-launch button:hover {
+  border-color: var(--ink-2);
+}
+.kp button[aria-pressed="true"],
+.kp button.kp-primary {
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-ink);
+}
+.kp .kp-close {
+  font-size: 20px;
+  line-height: 1;
+  background: none;
+  border: 0;
+}
+.kp .kp-right {
+  margin-left: auto;
+}
+.kp fieldset,
+.kp-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+}
+.kp fieldset {
+  border: 0;
+  padding: 18px 22px 24px;
+}
+.kp fieldset:disabled {
+  opacity: 0.7;
+}
+.kp small {
+  color: var(--ink-2);
+  display: block;
+  font-size: 12px;
+}
+.kp strong {
+  font-weight: 600;
+}
+.kp label:not(.kp-row) {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.kp input {
+  min-width: 0;
+  font-weight: 400;
+  width: 100%;
+}
+.kp input[type="checkbox"] {
+  width: 16px;
+  accent-color: var(--ink-1);
+}
+.kp [role="alert"] {
+  color: var(--sig-err);
+}
+.kp summary {
+  font-weight: 600;
+  cursor: pointer;
+  padding: 5px 0;
+}
+.kp-inputs,
+.kp-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.kp-card,
+.kp-stats > div {
+  background: var(--bg-rail);
+  border: 1px solid var(--hairline);
+  padding: 14px;
+  border-radius: 14px;
+}
+.kp-stats strong {
+  display: block;
+  font-size: clamp(15px, 3vw, 20px);
+  letter-spacing: -0.03em;
+  margin-top: 5px;
+}
+.kp-block {
+  display: grid;
+  grid-template-columns: 60px minmax(0, 1fr);
+  padding: 14px 0;
+  gap: 12px;
+  border-top: 1px solid var(--hairline);
+}
+.kp-block > div {
+  border-left: 3px solid var(--sig-ok);
+  padding-left: 13px;
+}
+.kp-block[data-kind="meeting"] > div {
+  border-color: var(--ink-2);
+}
+.kp-block[data-kind="goal"] > div {
+  border-color: #a48de1;
+}
+.kp-block .kp-row {
+  margin-top: 8px;
+  gap: 5px;
+}
+.kp-block .kp-row button {
+  font-size: 12px;
+  padding: 5px 8px;
+}
+.kp-block .kp-row input {
+  width: 75px;
+}
+.kp-card progress {
+  accent-color: var(--ink-1);
+  width: 100%;
+  height: 8px;
+}
+.kp-graph {
+  display: flex;
+  gap: 3px;
+  height: 76px;
+  align-items: stretch;
+}
+.kp .kp-graph button {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  justify-content: end;
+  min-width: 1px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: var(--bg-active);
+  overflow: hidden;
+}
+.kp .kp-graph button[aria-pressed="true"] {
+  outline: 1px solid var(--ink-2);
+  outline-offset: 1px;
+}
+.kp-graph i {
+  width: 100%;
+  display: block;
+  background: var(--sig-ok);
+}
+.kp-graph i:first-child {
+  background: var(--sig-err);
+}
+.kp-model {
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+}
+.kp-launch {
+  padding: 0 14px 10px;
+  color: var(--ink-1);
+  font-size: 12px;
+}
+.kp-launch button {
+  flex: 1;
+  border-color: var(--hairline);
+}
+@media (max-width: 490px) {
+  .kp fieldset,
+  .kp header {
+    padding: 12px;
+  }
+  .kp-inputs {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .kp-stats {
+    gap: 4px;
+  }
+  .kp-stats > div {
+    padding: 8px;
+  }
+  .kp-stats small {
+    font-size: 10.5px;
+  }
+  .kp button {
+    padding: 6px 8px;
+    font-size: 12px;
+  }
+  .kp-block {
+    grid-template-columns: 45px minmax(0, 1fr);
+    gap: 6px;
+  }
+}

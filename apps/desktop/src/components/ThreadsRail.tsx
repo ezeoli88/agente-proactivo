@@ -1,10 +1,14 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import type { MissionEntry } from "./MissionsDialog";
 import {
   effortLabel,
   findModelOption,
   isProviderId,
   LIFE_DOMAINS,
   lifeDomainLabel,
+  priorityOptions,
+  preferenceValue,
+  type PreferenceState,
   type AgentGoal,
   type AgentSchedule,
   type AgentThread,
@@ -20,9 +24,11 @@ import {
   type McpTransport,
   type MemoryFile,
   type MemoryFileName,
+  type Mission,
   type ModelCatalogMap,
   type PersonalContextSnapshot,
   type PersonalTask,
+  type ProactivityState,
   type ProviderId,
   type RemoteAccessInfo,
   type RunTrace,
@@ -37,9 +43,19 @@ import { RichText } from "./RichText";
 import { StatusIcon } from "./StatusIcon";
 import { StreamingText } from "./StreamingText";
 
-export type RailTab = "hilos" | "objetivos" | "memoria" | "contexto";
+const ProactivityPane = lazy(() =>
+  import("./ProactivityPane").then((m) => ({ default: m.ProactivityPane })),
+);
+const PlanningDialog = lazy(() => import("./PlanningDialog"));
+const PreferencesPane = lazy(() => import("./PreferencesPane"));
+
+export type RailTab = "hilos" | "objetivos" | "memoria" | "contexto" | "proactividad";
 
 interface ThreadsRailProps {
+  missions: Mission[];
+  onMissions: (entry: MissionEntry) => void;
+  proactivity?: ProactivityState;
+  preferences?: PreferenceState;
   threads: AgentThread[];
   threadStreams: Record<string, string>;
   watched: WatchedTarget[];
@@ -147,7 +163,11 @@ interface ThreadsRailProps {
   onHidePanel: () => void;
 }
 
-export function ThreadsRail({
+export const ThreadsRail = memo(function ThreadsRail({
+  missions,
+  onMissions,
+  proactivity,
+  preferences,
   threads,
   threadStreams,
   watched,
@@ -205,6 +225,7 @@ export function ThreadsRail({
   onRunDreaming,
   onHidePanel,
 }: ThreadsRailProps) {
+  const [planning,setPlanning]=useState<"day"|"report"|null>(null);
   const [tab, setTab] = useState<RailTab>("hilos");
   const [replyInput, setReplyInput] = useState("");
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
@@ -216,7 +237,10 @@ export function ThreadsRail({
   // Personal Inbox form state
   const [taskTitle, setTaskTitle] = useState("");
   const [taskDomain, setTaskDomain] = useState<LifeDomain>("personal");
-  const [taskPriority, setTaskPriority] = useState<TaskPriority>("normal");
+  const [taskPriority, setTaskPriority] = useState<TaskPriority | "">("");
+  const preferredPriority = preferences?.items.find(
+    (item) => item.key === `priority.${taskDomain}` && item.status === "active",
+  );
   const [taskDue, setTaskDue] = useState("");
   const [showDoneTasks, setShowDoneTasks] = useState(false);
 
@@ -260,10 +284,30 @@ export function ThreadsRail({
   const wasThreadStreamingRef = useRef<Record<string, boolean>>({});
   const streamedThreadChatIdsRef = useRef<Set<string>>(new Set());
 
-  const activeThread = openThreadId
-    ? threads.find((t) => t.id === openThreadId) ?? null
-    : null;
+  const activeThread = useMemo(
+    () => (openThreadId ? threads.find((t) => t.id === openThreadId) ?? null : null),
+    [openThreadId, threads],
+  );
   const activeThreadStream = activeThread ? threadStreams[activeThread.id] ?? "" : "";
+  const mission = useMemo(
+    () =>
+      activeThread &&
+      missions.find(
+        (m) =>
+          m.sourceThreadId !== activeThread.id &&
+          m.runs.some((run) => run.threadId === activeThread.id),
+      ),
+    [activeThread, missions],
+  );
+  const activeMissions = useMemo(
+    () => missions.filter((m) => m.status !== "done" && m.status !== "cancelled"),
+    [missions],
+  );
+  const goalsById = useMemo(() => new Map(goals.map((g) => [g.id, g])), [goals]);
+  const activeThreadStepsById = useMemo(
+    () => new Map((activeThread?.steps ?? []).map((s) => [s.id, s])),
+    [activeThread?.steps],
+  );
 
   if (activeThread) {
     if (activeThreadStream.length > 0) {
@@ -284,9 +328,12 @@ export function ThreadsRail({
     ? activeThread.steps.length > 0 ||
       activeThread.chat.some((c) => c.role === "user")
     : false;
-  const activeGoalCount = goals.filter((g) => g.status === "active").length;
-  const openTasks = tasks.filter((t) => t.status !== "done");
-  const doneTasks = tasks.filter((t) => t.status === "done");
+  const activeGoalCount = useMemo(
+    () => goals.filter((g) => g.status === "active").length,
+    [goals],
+  );
+  const openTasks = useMemo(() => tasks.filter((t) => t.status !== "done"), [tasks]);
+  const doneTasks = useMemo(() => tasks.filter((t) => t.status === "done"), [tasks]);
   const lifeBadgeCount = openTasks.length + activeGoalCount;
 
   useEffect(() => {
@@ -353,12 +400,12 @@ export function ThreadsRail({
     await onCreateTask({
       title,
       domain: taskDomain,
-      priority: taskPriority,
+      priority: taskPriority || undefined,
       dueAt: taskDue.trim() || null,
     });
     setTaskTitle("");
     setTaskDue("");
-    setTaskPriority("normal");
+    setTaskPriority("");
   };
 
   const handleAddGoal = async (e: FormEvent) => {
@@ -540,12 +587,22 @@ export function ThreadsRail({
             )}
           </button>
 
+          {proactivity && (
+            <button type="button" className={`rail-tab ${tab === "proactividad" ? "active" : ""}`}
+              onClick={() => setTab("proactividad")}>
+              Proactividad
+              {proactivity.focusReason && <span className="focus-indicator" title={proactivity.focusReason} />}
+            </button>
+          )}
           <button
             type="button"
             className={`rail-tab ${tab === "memoria" ? "active" : ""}`}
             onClick={() => setTab("memoria")}
           >
             <span>Memoria</span>
+            {preferences?.items.some((item) => item.status === "suggested") && (
+              <span className="focus-indicator" title="Preferencias para revisar" />
+            )}
             {runtime.pendingMemorySignals > 0 && (
               <span
                 style={{
@@ -625,6 +682,45 @@ export function ThreadsRail({
         </div>
       </div>
 
+      {((tab === "hilos" && !activeThread) || tab === "objetivos") && (
+        <button className="missions-link" onClick={() => onMissions({})}>
+          <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden>
+            <circle cx="10" cy="10" r="8"/><circle cx="10" cy="10" r="4.3"/><circle cx="10" cy="10" r="1"/>
+          </svg>
+          Misiones
+          <span>{activeMissions.length ? `${activeMissions.length} en seguimiento` : "Crear o revisar"}</span>
+          <span aria-hidden>›</span>
+        </button>
+      )}
+      {((tab==="hilos" && !activeThread) || tab==="objetivos") && (
+        <div className="kp-launch">
+          <button onClick={()=>setPlanning("day")}>Plan diario</button>
+          <button onClick={()=>setPlanning("report")}>Rendimiento</button>
+        </div>
+      )}
+      {planning && (
+        <Suspense fallback={null}>
+          <PlanningDialog
+            initial={planning}
+            close={() => setPlanning(null)}
+            revision={[
+              personalContext.calendar.syncedAt,
+              ...tasks.map((t) => t.updatedAt),
+              ...goals.map((g) => g.updatedAt),
+              ...(preferences?.items ?? [])
+                .filter((item) => item.status === "active" && item.key.startsWith("duration."))
+                .map((item) => item.key + "=" + item.value),
+            ].join("/")}
+            complete={(id) => onUpdateTask(id, { status: "done" })}
+          />
+        </Suspense>
+      )}
+      {tab === "proactividad" && proactivity && (
+        <Suspense fallback={null}>
+          <ProactivityPane state={proactivity} watched={watched} />
+        </Suspense>
+      )}
+
       {/* TAB 1A: THREADS LIST */}
       {tab === "hilos" && !activeThread && (
         <div className="thread-list">
@@ -646,9 +742,7 @@ export function ThreadsRail({
               const modelOpt = findModelOption(t.provider, t.model, models);
               const modelText = modelOpt?.label ?? t.model;
               const hasEffort = !modelOpt || modelOpt.supportedEfforts.length > 0;
-              const linkedGoal = t.goalId
-                ? goals.find((g) => g.id === t.goalId)
-                : undefined;
+              const linkedGoal = t.goalId ? goalsById.get(t.goalId) : undefined;
               const threadHasRun =
                 t.steps.length > 0 || t.chat.some((c) => c.role === "user");
               const rowStatus =
@@ -858,10 +952,19 @@ export function ThreadsRail({
             </div>
           </div>
 
+          {mission ? (
+            <button className="missions-link" onClick={() => onMissions({ id: mission.id })}>
+              Ver misión <span>{mission.title}</span><span aria-hidden>›</span>
+            </button>
+          ) : activeThread.status === "done" && activeThreadHasRun && activeThread.chat.some(c => c.role === "assistant") && (
+            <button className="missions-link" onClick={() => onMissions({ source: activeThread })}>
+              Revisión cruzada <span>Elegir modelos</span><span aria-hidden>›</span>
+            </button>
+          )}
           <div ref={threadScrollRef} className="thread-chat-scroll">
             {activeThread.chat.map((entry) => {
               if (entry.role === "step" && entry.stepId) {
-                const step = activeThread.steps.find((s) => s.id === entry.stepId);
+                const step = activeThreadStepsById.get(entry.stepId);
                 if (!step) return null;
                 const isOpen = Boolean(expandedSteps[step.id]);
                 return (
@@ -1012,7 +1115,7 @@ export function ThreadsRail({
               </div>
             )}
 
-            {((activeThread.status === "done" && activeThreadHasRun) ||
+            {!mission && ((activeThread.status === "done" && activeThreadHasRun) ||
               activeThread.status === "cancelled") && (
               <div
                 className="banner-box"
@@ -1066,7 +1169,7 @@ export function ThreadsRail({
           </div>
 
           {/* Dedicated Right-Panel Thread Composer */}
-          <div style={{ padding: "4px 16px 14px", flexShrink: 0, display: "flex", flexDirection: "column", gap: 8 }}>
+          {!mission && <div style={{ padding: "4px 16px 14px", flexShrink: 0, display: "flex", flexDirection: "column", gap: 8 }}>
             {activeThreadQueuedItems.length > 0 && (
               <div className="queue-tray msg-enter">
                 <div className="queue-tray-head mono">
@@ -1159,7 +1262,7 @@ export function ThreadsRail({
                 }
               />
             </div>
-          </div>
+          </div>}
         </div>
       )}
 
@@ -1263,6 +1366,27 @@ export function ThreadsRail({
                         <span className="domain-pill">
                           {lifeDomainLabel(tk.domain)}
                         </span>
+                        {(preferences?.enabled || preferences?.items.some(
+                          (i) => i.status === "active" && i.key === `priority.${tk.domain}`,
+                        )) && (
+                          <select
+                            aria-label={`Prioridad de ${tk.title}`}
+                            value={tk.priority}
+                            style={{
+                              font: "inherit",
+                              color: "var(--ink-2)",
+                              background: "var(--bg-elevated)",
+                              border: 0,
+                            }}
+                            onChange={(e) =>
+                              void onUpdateTask(tk.id, { priority: e.target.value as TaskPriority })
+                            }
+                          >
+                            {Object.entries(priorityOptions).map(([value, label]) => (
+                              <option key={value} value={value}>{label}</option>
+                            ))}
+                          </select>
+                        )}
                         {tk.dueAt && (
                           <span>
                             {isOverdue ? "vencida · " : ""}
@@ -1364,8 +1488,9 @@ export function ThreadsRail({
                   ))}
                 </select>
                 <select
+                  aria-label="Prioridad del nuevo pendiente"
                   value={taskPriority}
-                  onChange={(e) => setTaskPriority(e.target.value as TaskPriority)}
+                  onChange={(e) => setTaskPriority(e.target.value as TaskPriority | "")}
                   style={{
                     fontSize: 11.5,
                     padding: "6px 7px",
@@ -1375,7 +1500,14 @@ export function ThreadsRail({
                     color: "var(--ink-2)",
                   }}
                 >
-                  <option value="normal">Normal</option>
+                  <option value="">
+                    {preferredPriority
+                      ? `Preferida · ${preferenceValue(preferredPriority.key, preferredPriority.value)}`
+                      : preferences?.enabled ? "Predeterminada · Normal" : "Normal"}
+                  </option>
+                  {(preferredPriority || preferences?.enabled || taskPriority === "normal") && (
+                    <option value="normal">Normal</option>
+                  )}
                   <option value="high">Alta</option>
                   <option value="low">Baja</option>
                 </select>
@@ -1475,6 +1607,10 @@ export function ThreadsRail({
                       >
                         {runningGoalId === g.id ? "…" : "Evaluar"}
                       </button>
+                      {g.status === "active" && <button type="button" className="btn-outline"
+                        style={{fontSize:11,padding:"3px 7px"}} onClick={() => onMissions({goal:g})}>
+                        Misión
+                      </button>}
                       <button
                         type="button"
                         className="btn-ghost"
@@ -1682,7 +1818,7 @@ export function ThreadsRail({
                   </div>
                 </div>
                 <div className="mono" style={{ fontSize: 11, color: "var(--ink-3)" }}>
-                  {s.createdBy} · {s.cronExpr ? s.cronExpr : "una vez"} · próx: {formatShortTime(s.nextRunAt)}
+                  {s.action === "inbox_task" ? "Crear en el Inbox" : s.createdBy} · {s.cronExpr ? s.cronExpr : "una vez"} · próx: {formatShortTime(s.nextRunAt)}
                 </div>
               </div>
             ))}
@@ -1765,6 +1901,11 @@ export function ThreadsRail({
             gap: 12,
           }}
         >
+          {preferences && (
+            <Suspense fallback={null}>
+              <PreferencesPane state={preferences} />
+            </Suspense>
+          )}
           {/* Dreaming status & manual trigger */}
           <div
             className="soft-surface"
@@ -2860,4 +3001,4 @@ export function ThreadsRail({
       )}
     </aside>
   );
-}
+});

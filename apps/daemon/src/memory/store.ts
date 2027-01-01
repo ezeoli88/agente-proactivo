@@ -60,7 +60,16 @@ export function isMemoryFileName(name: string): name is MemoryFileName {
   return ALLOWED_NAMES.has(name);
 }
 
+const SPEC_BY_NAME = new Map<MemoryFileName, MemoryFileSpec>(
+  MEMORY_SPECS.map((spec) => [spec.name, spec]),
+);
+
 export class MemoryStore {
+  private cache = new Map<
+    MemoryFileName,
+    { mtimeMs: number; size: number; file: MemoryFile }
+  >();
+
   constructor(private readonly memoryDir: string) {
     mkdirSync(this.memoryDir, { recursive: true });
     this.ensureSeedFiles();
@@ -76,33 +85,53 @@ export class MemoryStore {
   }
 
   listFiles(): MemoryFile[] {
-    this.ensureSeedFiles();
     return MEMORY_SPECS.map((spec) => this.readFile(spec.name));
   }
 
   readFile(name: MemoryFileName): MemoryFile {
-    const spec = MEMORY_SPECS.find((s) => s.name === name)!;
+    const spec = SPEC_BY_NAME.get(name)!;
     const full = join(this.memoryDir, spec.name);
-    if (!existsSync(full)) {
+    let st;
+    try {
+      st = statSync(full);
+    } catch {
+      mkdirSync(this.memoryDir, { recursive: true });
       writeFileSync(full, spec.seed, "utf8");
+      st = statSync(full);
+    }
+    const cached = this.cache.get(name);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.file;
     }
     const content = readFileSync(full, "utf8");
-    const updatedAt = statSync(full).mtime.toISOString();
-    return {
+    const file: MemoryFile = {
       name: spec.name,
       title: spec.title,
       description: spec.description,
       content,
-      updatedAt,
+      updatedAt: st.mtime.toISOString(),
     };
+    this.cache.set(name, { mtimeMs: st.mtimeMs, size: st.size, file });
+    return file;
   }
 
   writeFile(name: MemoryFileName, content: string): MemoryFile {
     mkdirSync(this.memoryDir, { recursive: true });
     const full = join(this.memoryDir, name);
     const normalized = content.replace(/\r\n/g, "\n");
-    writeFileSync(full, normalized.endsWith("\n") ? normalized : `${normalized}\n`, "utf8");
-    return this.readFile(name);
+    const finalContent = normalized.endsWith("\n") ? normalized : `${normalized}\n`;
+    writeFileSync(full, finalContent, "utf8");
+    const st = statSync(full);
+    const spec = SPEC_BY_NAME.get(name)!;
+    const file: MemoryFile = {
+      name: spec.name,
+      title: spec.title,
+      description: spec.description,
+      content: finalContent,
+      updatedAt: st.mtime.toISOString(),
+    };
+    this.cache.set(name, { mtimeMs: st.mtimeMs, size: st.size, file });
+    return file;
   }
 
   appendLine(name: MemoryFileName, line: string): MemoryFile {

@@ -22,6 +22,11 @@ export function resolveDefaultApkPath(): string {
     "../../android/dist/agente-proactivo.apk",
   );
   if (existsSync(distApk)) return distApk;
+  const releaseApk = resolve(
+    import.meta.dir,
+    "../../android/app/build/outputs/apk/release/app-release.apk",
+  );
+  if (existsSync(releaseApk)) return releaseApk;
   const gradleApk = resolve(
     import.meta.dir,
     "../../android/app/build/outputs/apk/debug/app-debug.apk",
@@ -66,20 +71,31 @@ export function isTailscaleIpv4(ip: string): boolean {
   return parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
 }
 
+let cachedTailscaleIp: { value: string | null; expiresAt: number } | null = null;
+let cachedClis: { value: Record<string, boolean>; expiresAt: number } | null = null;
+
 export function detectTailscaleIp(): string | null {
   if (process.env.AGENTE_TAILSCALE_IP) {
     return process.env.AGENTE_TAILSCALE_IP;
   }
+  const now = Date.now();
+  if (cachedTailscaleIp && now < cachedTailscaleIp.expiresAt) {
+    return cachedTailscaleIp.value;
+  }
+  let found: string | null = null;
   const nets = networkInterfaces();
   for (const entries of Object.values(nets)) {
     if (!entries) continue;
     for (const entry of entries) {
       if (entry.family === "IPv4" && !entry.internal && isTailscaleIpv4(entry.address)) {
-        return entry.address;
+        found = entry.address;
+        break;
       }
     }
+    if (found) break;
   }
-  return null;
+  cachedTailscaleIp = { value: found, expiresAt: now + 15_000 };
+  return found;
 }
 
 export function buildRemoteAccessInfo(
@@ -133,10 +149,15 @@ export function buildRemoteAccessInfo(
 }
 
 export function detectAvailableClis(): Record<string, boolean> {
+  const now = Date.now();
+  if (cachedClis && now < cachedClis.expiresAt) {
+    return { ...cachedClis.value };
+  }
   const bins = ["gh", "git", "claude", "codex", "agy", "opencode"];
   const result: Record<string, boolean> = {};
   for (const bin of bins) {
     result[bin] = Boolean(Bun.which(bin));
   }
-  return result;
+  cachedClis = { value: result, expiresAt: now + 60_000 };
+  return { ...result };
 }

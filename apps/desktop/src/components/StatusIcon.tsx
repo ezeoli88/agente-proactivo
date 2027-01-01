@@ -1,6 +1,7 @@
+import { memo } from "react";
 import type { ThreadStatus } from "@agente-proactivo/shared";
 
-export function StatusIcon({
+export const StatusIcon = memo(function StatusIcon({
   status,
 }: {
   status: ThreadStatus | "idle" | "running" | "done" | "error";
@@ -85,4 +86,4 @@ export function StatusIcon({
       <polyline points="8.5 12.5 11 15 15.8 9.5" />
     </svg>
   );
-}
+});

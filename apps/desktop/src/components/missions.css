@@ -1,0 +1,414 @@
+.ms-sequence {
+  display: grid;
+  gap: 8px;
+  margin: 12px 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.ms-sequence button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  text-align: left;
+  gap: 5px;
+  background: var(--bg-rail);
+  color: inherit;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+}
+.ms-sequence button small:last-child {
+  grid-column: 1/-1;
+}
+.ms-sequence button[aria-current="true"] {
+  border-color: var(--ink-2);
+  background: var(--bg-active);
+}
+.ms-origin,
+.ms-memory {
+  border: 1px solid var(--hairline);
+  background: var(--bg-rail);
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+.ms-origin,
+.ms-solution {
+  display: grid;
+  gap: 6px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.ms-solution {
+  border-top: 1px solid var(--hairline);
+  padding-top: 10px;
+  margin-top: 10px;
+}
+.ms-solution > button {
+  justify-self: end;
+}
+.ms-dialog {
+  width: min(640px, calc(100vw - 24px));
+  max-width: none;
+  max-height: min(86dvh, 850px);
+  padding: 0;
+  border: 1px solid var(--hairline-strong);
+  color: var(--ink-1);
+  background: var(--bg-elevated);
+  border-radius: 19px;
+  box-shadow: var(--shadow-popover);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.ms-dialog::backdrop {
+  background: var(--backdrop);
+  backdrop-filter: blur(4px);
+}
+.ms-dialog header,
+.ms-line,
+.ms-dialog footer {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+}
+.ms-dialog header {
+  padding: 12px 20px;
+  background: var(--bg-glass-strong);
+  border-bottom: 1px solid var(--hairline);
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+.ms-dialog h2,
+.ms-dialog h3 {
+  font-weight: 600;
+  font-size: 18px;
+  letter-spacing: -0.02em;
+  margin: 0 0 7px;
+}
+.ms-dialog h3 {
+  font-size: 14px;
+}
+.ms-dialog label + h3 {
+  margin-top: 18px;
+}
+.ms-dialog header h2 {
+  flex: 1;
+  margin: 0;
+}
+.ms-dialog header button {
+  font-size: 23px;
+  line-height: 1.1;
+}
+.ms-dialog fieldset {
+  padding: 20px 24px 26px;
+  margin: 0;
+  min-inline-size: 0;
+  border: 0;
+}
+.ms-dialog button {
+  cursor: pointer;
+  min-height: 32px;
+  padding: 6px 11px;
+  flex-shrink: 0;
+  font-family: inherit;
+}
+.ms-dialog button:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+.ms-dialog p {
+  color: var(--ink-2);
+  margin: 4px 0 10px;
+  white-space: pre-wrap;
+}
+.ms-dialog small,
+.ms-deps {
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 400;
+}
+.ms-dialog summary {
+  font-weight: 500;
+  cursor: pointer;
+}
+.ms-dialog label {
+  display: grid;
+  gap: 6px;
+  font-weight: 500;
+  min-width: 0;
+}
+.ms-dialog :is(input:not([type="checkbox"]), textarea, select) {
+  font: 400 13px/1.45 var(--font-sans);
+  padding: 8px 10px;
+  width: 100%;
+  min-width: 0;
+  background: var(--bg-canvas);
+  border: 1px solid var(--hairline-strong);
+  border-radius: 9px;
+}
+.ms-dialog textarea {
+  resize: vertical;
+}
+.ms-dialog :focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 1px;
+}
+.ms-dialog input[type="checkbox"] {
+  accent-color: var(--ink-1);
+}
+.ms-stack,
+.ms-editor,
+.ms-stage-editor,
+.ms-team {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.ms-dialog footer {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--hairline);
+  padding-top: 14px;
+}
+.ms-dialog footer .btn-ghost {
+  margin-right: auto;
+}
+.ms-dialog footer .btn-primary,
+.ms-intro .btn-primary {
+  padding: 10px 15px;
+}
+.ms-row,
+.ms-run,
+.ms-stage-editor,
+.ms-empty {
+  display: block;
+  color: inherit;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 13px;
+  background: var(--bg-rail);
+  text-align: left;
+  padding: 14px;
+  margin: 10px 0;
+  width: 100%;
+  font-size: 13px;
+}
+.ms-dialog .ms-row {
+  padding: 14px;
+}
+.ms-row:hover {
+  background: var(--bg-soft);
+}
+.ms-empty {
+  border-style: dashed;
+  color: var(--ink-2);
+  text-align: center;
+  padding: 30px 18px;
+}
+.ms-run p {
+  max-height: 230px;
+  overflow: auto;
+}
+.ms-row p {
+  margin: 6px 0 0;
+  max-height: 38px;
+  overflow: hidden;
+}
+.ms-run button {
+  margin-top: 10px;
+}
+.ms-run small,
+.ms-row small {
+  display: block;
+  margin-top: 3px;
+}
+.ms-editor,
+.ms-team {
+  gap: 9px;
+  margin-top: 10px;
+}
+.ms-stage-editor {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+}
+.ms-deps,
+.ms-deps label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.ms-team > div {
+  display: grid;
+  gap: 6px;
+  grid-template-columns: 90px 1fr 1.4fr 84px;
+  align-items: center;
+}
+.ms-team > div select {
+  font-size: 12px;
+  padding: 7px 4px;
+}
+.ms-original {
+  grid-column: 2/-1;
+  color: var(--ink-2);
+}
+.ms-state {
+  border-radius: 30px;
+  display: inline-block;
+  padding: 3px 9px;
+  background: var(--bg-soft);
+  color: var(--ink-2);
+  font-weight: 500;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+.ms-state[data-status="running"] {
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-ink);
+}
+.ms-state[data-status="done"],
+.ms-run [data-verdict="pass"] {
+  color: var(--sig-ok);
+}
+.ms-state[data-status="blocked"],
+.ms-run [data-verdict="blocked"],
+.ms-danger,
+.ms-run [data-verdict="error"] {
+  color: var(--sig-err);
+}
+.ms-run [data-verdict="changes"] {
+  color: var(--sig-warn);
+}
+.ms-step {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--hairline);
+}
+.ms-step > span {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  height: 26px;
+  width: 26px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 50%;
+}
+.ms-step[data-active="true"] > span {
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-ink);
+}
+.ms-step p {
+  margin-bottom: 2px;
+}
+.ms-path,
+.ms-note,
+.ms-error {
+  padding: 12px;
+  font-size: 12px;
+  background: var(--bg-soft);
+  border-radius: 10px;
+}
+.ms-path {
+  user-select: all;
+}
+.ms-note {
+  border-left: 3px solid var(--sig-warn);
+  margin: 8px 0;
+}
+.ms-error {
+  position: sticky;
+  top: 57px;
+  color: var(--sig-err);
+  padding: 14px 22px;
+  z-index: 1;
+}
+.ms-dialog progress {
+  display: block;
+  width: 100%;
+  height: 5px;
+  appearance: none;
+  border: 0;
+  margin: 11px 0 15px;
+  border-radius: 8px;
+  overflow: hidden;
+}
+.ms-row progress {
+  margin-bottom: 0;
+}
+.ms-dialog progress::-webkit-progress-bar {
+  background: var(--hairline-strong);
+}
+.ms-dialog progress::-webkit-progress-value {
+  background: var(--sig-ok);
+}
+@media (max-width: 560px) {
+  .ms-dialog fieldset {
+    padding: 14px;
+  }
+  .ms-dialog header {
+    padding: 10px 12px;
+  }
+  .ms-team > div {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr) 65px;
+  }
+  .ms-team > div > span:first-child {
+    grid-column: 1/-1;
+    font-weight: 500;
+  }
+  .ms-original {
+    grid-column: 1/-1;
+  }
+  .ms-intro {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .ms-dialog footer {
+    gap: 6px;
+  }
+  .ms-dialog footer button {
+    font-size: 12px;
+  }
+}
+.ms-dialog .ms-consent {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 10px 0 4px;
+}
+.ms-delivery,
+.ms-delivery form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.ms-delivery {
+  background: var(--bg-rail);
+  border: 1px solid var(--hairline-strong);
+  padding: 14px;
+  border-radius: 14px;
+}
+.ms-delivery form {
+  border-top: 1px solid var(--hairline);
+  padding-top: 12px;
+}
+.ms-delivery pre {
+  max-height: 270px;
+  overflow: auto;
+  background: var(--bg-canvas);
+  border-radius: 8px;
+  padding: 10px;
+  white-space: pre-wrap;
+  font: 12px/1.55 var(--font-mono);
+}
+.ms-delivery .ms-plus {
+  color: var(--sig-ok);
+}
+.ms-delivery .ms-minus {
+  color: var(--sig-err);
+}
+.ms-delivery .ms-line {
+  flex-wrap: wrap;
+}
+.ms-delivery a {
+  color: var(--ink-1);
+}

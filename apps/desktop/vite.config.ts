@@ -5,6 +5,25 @@ export default defineConfig({
   base: "./",
   plugins: [react()],
   clearScreen: false,
+  build: {
+    target: ["es2022", "chrome107"],
+    cssMinify: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("node_modules/react/") || id.includes("node_modules/react-dom/") || id.includes("node_modules/scheduler/")) {
+            return "react-vendor";
+          }
+          if (id.includes("node_modules/@tauri-apps/")) {
+            return "tauri-api";
+          }
+          if (id.includes("node_modules/qrcode/")) {
+            return "qrcode";
+          }
+        },
+      },
+    },
+  },
   server: {
     port: 1420,
     strictPort: true,

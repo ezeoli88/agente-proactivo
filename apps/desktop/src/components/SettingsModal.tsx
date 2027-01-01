@@ -1,4 +1,6 @@
 import { useState } from "react";
+import { isTauriEnv } from "../lib/tauri";
+import { setSphereVisible, useSphereVisible } from "../lib/sphere";
 import {
   effortLabel,
   findModelOption,
@@ -59,6 +61,7 @@ export function SettingsModal({
   const [qrMode, setQrMode] = useState<"install" | "pair">("install");
   const [copiedMode, setCopiedMode] = useState<"link" | "json" | null>(null);
 
+  const sphereVisible = useSphereVisible();
   const mainModelOpt = findModelOption(config.provider, config.model, models);
   const mainModelLabel = mainModelOpt?.label ?? config.model;
   const mainHasEffort = !mainModelOpt || mainModelOpt.supportedEfforts.length > 0;
@@ -216,6 +219,21 @@ export function SettingsModal({
             </div>
           </div>
         </div>
+
+        {isTauriEnv() && (
+          <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
+            <div style={{flex:1}}>
+              <strong style={{fontSize:13}}>Mini esfera flotante</strong>
+              <div style={{fontSize:12,color:"var(--ink-2)"}}>
+                Siempre visible sobre otras ventanas. Arrastrá la barra para moverla o soltá archivos sobre ella.
+              </div>
+            </div>
+            <button type="button" className="btn-outline" style={{padding:"7px 12px"}}
+              onClick={()=>void setSphereVisible(!sphereVisible)}>
+              {sphereVisible ? "Ocultar" : "Mostrar"}
+            </button>
+          </div>
+        )}
 
         {/* Thread Worker Model Defaults */}
         <div

@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { Preferences } from "./runtime/preferences";
 import { randomBytes, randomUUID } from "node:crypto";
 import {
   createEmptyPersonalContext,
@@ -14,6 +15,7 @@ import {
   normalizeEffortForModel,
   type AgentGoal,
   type AgentNotification,
+  type AlertInteraction,
   type AgentSchedule,
   type AgentThread,
   type BotConfig,
@@ -75,18 +77,51 @@ export function generateRemoteToken(): string {
 
 export class Store {
   readonly db: Database;
+  readonly preferences: Preferences;
+  traceDemo = false;
   private closed = false;
+  private configCache: BotConfig | null = null;
 
   constructor(dbPath: string) {
     this.db = new Database(dbPath, { create: true });
     this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA synchronous = NORMAL;");
+    this.db.exec("PRAGMA temp_store = MEMORY;");
+    this.db.exec("PRAGMA cache_size = -16000;");
+    this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.migrate();
+    this.preferences = new Preferences(this.db);
     this.ensureDefaults();
   }
 
   private migrate(): void {
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS preference_profile(
+        id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS planning_preferences(
+        key TEXT PRIMARY KEY, data TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS daily_plans(
+        day TEXT PRIMARY KEY, data TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS missions (
+        id TEXT PRIMARY KEY,
+        updated_at TEXT NOT NULL,
+        data TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS verified_solutions (
+        id TEXT PRIMARY KEY,
+        repo TEXT NOT NULL,
+        mission_id TEXT NOT NULL,
+        command TEXT NOT NULL,
+        diagnosis TEXT NOT NULL,
+        solution TEXT NOT NULL,
+        verified_at TEXT NOT NULL,
+        UNIQUE(repo, command, diagnosis)
+      );
+      CREATE INDEX IF NOT EXISTS solutions_by_repo ON verified_solutions(repo,verified_at);
       CREATE TABLE IF NOT EXISTS bot_config (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         name TEXT NOT NULL,
@@ -207,6 +242,36 @@ export class Store {
         completed_at TEXT
       );
 
+      CREATE TABLE IF NOT EXISTS opportunity_events (
+        event_id TEXT PRIMARY KEY, repo TEXT NOT NULL, at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS opportunities (
+        id TEXT PRIMARY KEY, pattern TEXT UNIQUE NOT NULL, data TEXT NOT NULL,
+        status TEXT NOT NULL, last_seen TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS automation_rules (
+        id TEXT PRIMARY KEY, draft TEXT NOT NULL,
+        enabled INTEGER NOT NULL, last_run_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS automation_runs (
+        rule_id TEXT NOT NULL, event_key TEXT NOT NULL, name TEXT NOT NULL,
+        status TEXT NOT NULL, result TEXT NOT NULL, at TEXT NOT NULL,
+        PRIMARY KEY(rule_id, event_key)
+      );
+      CREATE TABLE IF NOT EXISTS commitments (
+        id TEXT PRIMARY KEY, source_ref TEXT UNIQUE NOT NULL,
+        kind TEXT NOT NULL, title TEXT NOT NULL, origin TEXT NOT NULL,
+        evidence TEXT NOT NULL, due_at TEXT NOT NULL, observed_at TEXT NOT NULL,
+        thread_id TEXT, message_id TEXT, dismissed INTEGER NOT NULL DEFAULT 0,
+        resolution TEXT,
+        task_id TEXT UNIQUE REFERENCES personal_tasks(id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS focus_state (
+        id INTEGER PRIMARY KEY CHECK(id = 1), settings TEXT NOT NULL, scores TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS deferred_alerts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL, release_at TEXT
+      );
       CREATE TABLE IF NOT EXISTS notifications (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         title TEXT NOT NULL,
@@ -314,6 +379,22 @@ export class Store {
     `);
 
     this.ensureIncrementalColumns();
+    if (!this.getTableColumns("run_traces").has("simulated"))
+      this.db.exec("ALTER TABLE run_traces ADD COLUMN simulated INTEGER NOT NULL DEFAULT 0");
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS traces_in_period ON run_traces(created_at);
+      CREATE INDEX IF NOT EXISTS idx_run_traces_kind_status ON run_traces(kind, status, finished_at);
+      CREATE INDEX IF NOT EXISTS idx_thread_steps_thread_id ON thread_steps(thread_id);
+      CREATE INDEX IF NOT EXISTS idx_thread_chat_thread_id ON thread_chat(thread_id);
+      CREATE INDEX IF NOT EXISTS idx_threads_updated_at ON threads(updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_missions_updated_at ON missions(updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_personal_tasks_due ON personal_tasks(status, due_at, reminded_at);
+      CREATE INDEX IF NOT EXISTS idx_personal_tasks_source_ref ON personal_tasks(source_ref);
+      CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at);
+      CREATE INDEX IF NOT EXISTS idx_goals_due ON goals(status, next_check_at);
+      CREATE INDEX IF NOT EXISTS idx_memory_signals_proc ON memory_signals(processed, created_at);
+      CREATE INDEX IF NOT EXISTS idx_automation_runs_at ON automation_runs(status, at);
+    `);
   }
 
   private getTableColumns(table: string): Set<string> {
@@ -327,6 +408,9 @@ export class Store {
   }
 
   private ensureIncrementalColumns(): void {
+    if (!this.getTableColumns("notifications").has("interaction_json")) {
+      this.db.exec("ALTER TABLE notifications ADD COLUMN interaction_json TEXT;");
+    }
     const cfgCols = this.getTableColumns("bot_config");
     let addedThreadCols = false;
     if (!cfgCols.has("theme")) {
@@ -638,6 +722,9 @@ export class Store {
   // ==================== BOT CONFIG ====================
 
   getConfig(): BotConfig {
+    if (this.configCache) {
+      return { ...this.configCache };
+    }
     const row = this.db
       .query("SELECT * FROM bot_config WHERE id = 1")
       .get() as Record<string, unknown>;
@@ -648,7 +735,7 @@ export class Store {
         ? rawTheme
         : "dark";
 
-    return {
+    const cfg: BotConfig = {
       name: String(row.name),
       finish: String(row.finish) as SphereFinish,
       theme,
@@ -669,6 +756,8 @@ export class Store {
       tailscaleEnabled: Boolean(row.tailscale_enabled),
       remoteToken: String(row.remote_token),
     };
+    this.configCache = cfg;
+    return { ...cfg };
   }
 
   updateConfig(patch: Partial<BotConfig>): BotConfig {
@@ -712,7 +801,8 @@ export class Store {
         next.remoteToken,
       );
 
-    return next;
+    this.configCache = next;
+    return { ...next };
   }
 
   getOrchestratorSession(): {
@@ -855,11 +945,32 @@ export class Store {
 
   findWatched(repo: string, prNumber: number | null = null): WatchedTarget | null {
     const lower = repo.trim().toLowerCase();
-    return (
-      this.listWatched().find(
-        (w) => w.repo.toLowerCase() === lower && w.prNumber === prNumber,
-      ) ?? null
-    );
+    const row = (
+      prNumber === null
+        ? this.db
+            .query(
+              "SELECT * FROM watched_targets WHERE lower(repo) = ? AND pr_number IS NULL LIMIT 1",
+            )
+            .get(lower)
+        : this.db
+            .query(
+              "SELECT * FROM watched_targets WHERE lower(repo) = ? AND pr_number = ? LIMIT 1",
+            )
+            .get(lower, prNumber)
+    ) as Record<string, unknown> | null;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      repo: String(row.repo),
+      prNumber: row.pr_number === null ? null : Number(row.pr_number),
+      localPath: row.local_path === null ? null : String(row.local_path),
+      status: String(row.status) as WatchHealth,
+      note: String(row.note),
+      lastSha: row.last_sha === null ? null : String(row.last_sha),
+      lastCheckedAt: row.last_checked_at === null ? null : String(row.last_checked_at),
+      etag: row.etag === null ? null : String(row.etag),
+      createdAt: String(row.created_at),
+    };
   }
 
   addWatched(input: {
@@ -943,11 +1054,21 @@ export class Store {
   listOrchestratorMessages(limit = 120): OrchestratorMessage[] {
     const rows = this.db
       .query(
-        `SELECT * FROM orchestrator_messages ORDER BY created_at ASC LIMIT ?`,
+        `SELECT * FROM orchestrator_messages ORDER BY rowid DESC LIMIT ?`,
       )
       .all(limit) as Record<string, unknown>[];
 
-    return rows.map((r) => ({
+    return rows.reverse().map((r) => this.mapMessage(r));
+  }
+
+  getMessage(id: string): OrchestratorMessage | null {
+    const row = this.db.query("SELECT * FROM orchestrator_messages WHERE id = ?")
+      .get(id) as Record<string, unknown> | null;
+    return row ? this.mapMessage(row) : null;
+  }
+
+  private mapMessage(r: Record<string, unknown>): OrchestratorMessage {
+    return {
       id: String(r.id),
       role: String(r.role) as "user" | "bot",
       text: String(r.text),
@@ -968,7 +1089,7 @@ export class Store {
         ? (JSON.parse(String(r.cards_json)) as UiCard[])
         : undefined,
       createdAt: String(r.created_at),
-    }));
+    };
   }
 
   addOrchestratorMessage(input: {
@@ -1041,9 +1162,7 @@ export class Store {
       resultUrl?: string;
     },
   ): OrchestratorMessage | null {
-    const msg = this.listOrchestratorMessages(500).find(
-      (m) => m.id === messageId,
-    );
+    const msg = this.getMessage(messageId);
     if (!msg?.decisionCard) return null;
     const updatedCard: DecisionCard = {
       ...msg.decisionCard,
@@ -1067,30 +1186,8 @@ export class Store {
 
   // ==================== THREADS ====================
 
-  listThreads(): AgentThread[] {
-    const rows = this.db
-      .query("SELECT * FROM threads ORDER BY updated_at DESC")
-      .all() as Record<string, unknown>[];
-    return rows.map((r) => this.hydrateThread(r));
-  }
-
-  getThread(id: string): AgentThread | null {
-    const row = this.db
-      .query("SELECT * FROM threads WHERE id = ?")
-      .get(id) as Record<string, unknown> | null;
-    return row ? this.hydrateThread(row) : null;
-  }
-
-  private hydrateThread(r: Record<string, unknown>): AgentThread {
-    const id = String(r.id);
-    const stepRows = this.db
-      .query("SELECT * FROM thread_steps WHERE thread_id = ? ORDER BY rowid ASC")
-      .all(id) as Record<string, unknown>[];
-    const chatRows = this.db
-      .query("SELECT * FROM thread_chat WHERE thread_id = ? ORDER BY rowid ASC")
-      .all(id) as Record<string, unknown>[];
-
-    const steps: ThreadStep[] = stepRows.map((s) => ({
+  private mapThreadStep(s: Record<string, unknown>): ThreadStep {
+    return {
       id: String(s.id),
       threadId: String(s.thread_id),
       tool: String(s.tool),
@@ -1100,19 +1197,27 @@ export class Store {
       diffDel: s.diff_del === null ? undefined : Number(s.diff_del),
       status: String(s.status) as "running" | "done" | "error",
       createdAt: String(s.created_at),
-    }));
+    };
+  }
 
-    const chat: ThreadChatEntry[] = chatRows.map((c) => ({
+  private mapThreadChat(c: Record<string, unknown>): ThreadChatEntry {
+    return {
       id: String(c.id),
       threadId: String(c.thread_id),
       role: String(c.role) as "user" | "assistant" | "step",
       text: String(c.text),
       stepId: c.step_id ? String(c.step_id) : undefined,
       createdAt: String(c.created_at),
-    }));
+    };
+  }
 
+  private mapThreadRow(
+    r: Record<string, unknown>,
+    steps: ThreadStep[],
+    chat: ThreadChatEntry[],
+  ): AgentThread {
     return {
-      id,
+      id: String(r.id),
       sessionId: r.session_id ? String(r.session_id) : null,
       goalId: r.goal_id ? String(r.goal_id) : null,
       title: String(r.title),
@@ -1131,6 +1236,97 @@ export class Store {
       steps,
       chat,
     };
+  }
+
+  listThreads(limit?: number): AgentThread[] {
+    const rows = (
+      limit !== undefined
+        ? this.db
+            .query("SELECT * FROM threads ORDER BY updated_at DESC LIMIT ?")
+            .all(limit)
+        : this.db.query("SELECT * FROM threads ORDER BY updated_at DESC").all()
+    ) as Record<string, unknown>[];
+
+    if (rows.length === 0) return [];
+
+    let stepRows: Record<string, unknown>[];
+    let chatRows: Record<string, unknown>[];
+
+    if (limit !== undefined) {
+      const ids = rows.map((r) => String(r.id));
+      const placeholders = ids.map(() => "?").join(",");
+      stepRows = this.db
+        .query(
+          `SELECT * FROM thread_steps WHERE thread_id IN (${placeholders}) ORDER BY rowid ASC`,
+        )
+        .all(...ids) as Record<string, unknown>[];
+      chatRows = this.db
+        .query(
+          `SELECT * FROM thread_chat WHERE thread_id IN (${placeholders}) ORDER BY rowid ASC`,
+        )
+        .all(...ids) as Record<string, unknown>[];
+    } else {
+      stepRows = this.db
+        .query("SELECT * FROM thread_steps ORDER BY rowid ASC")
+        .all() as Record<string, unknown>[];
+      chatRows = this.db
+        .query("SELECT * FROM thread_chat ORDER BY rowid ASC")
+        .all() as Record<string, unknown>[];
+    }
+
+    const stepsByThread = new Map<string, ThreadStep[]>();
+    for (const s of stepRows) {
+      const tid = String(s.thread_id);
+      let list = stepsByThread.get(tid);
+      if (!list) {
+        list = [];
+        stepsByThread.set(tid, list);
+      }
+      list.push(this.mapThreadStep(s));
+    }
+
+    const chatByThread = new Map<string, ThreadChatEntry[]>();
+    for (const c of chatRows) {
+      const tid = String(c.thread_id);
+      let list = chatByThread.get(tid);
+      if (!list) {
+        list = [];
+        chatByThread.set(tid, list);
+      }
+      list.push(this.mapThreadChat(c));
+    }
+
+    return rows.map((r) => {
+      const id = String(r.id);
+      return this.mapThreadRow(
+        r,
+        stepsByThread.get(id) ?? [],
+        chatByThread.get(id) ?? [],
+      );
+    });
+  }
+
+  getThread(id: string): AgentThread | null {
+    const row = this.db
+      .query("SELECT * FROM threads WHERE id = ?")
+      .get(id) as Record<string, unknown> | null;
+    return row ? this.hydrateThread(row) : null;
+  }
+
+  private hydrateThread(r: Record<string, unknown>): AgentThread {
+    const id = String(r.id);
+    const stepRows = this.db
+      .query("SELECT * FROM thread_steps WHERE thread_id = ? ORDER BY rowid ASC")
+      .all(id) as Record<string, unknown>[];
+    const chatRows = this.db
+      .query("SELECT * FROM thread_chat WHERE thread_id = ? ORDER BY rowid ASC")
+      .all(id) as Record<string, unknown>[];
+
+    return this.mapThreadRow(
+      r,
+      stepRows.map((s) => this.mapThreadStep(s)),
+      chatRows.map((c) => this.mapThreadChat(c)),
+    );
   }
 
   createThread(input: {
@@ -1566,7 +1762,7 @@ export class Store {
     const priority: TaskPriority =
       input.priority && isTaskPriority(input.priority)
         ? input.priority
-        : "normal";
+        : this.preferences.priority(domain);
     const source: TaskSource =
       input.source && isTaskSource(input.source) ? input.source : "user";
 
@@ -1615,7 +1811,8 @@ export class Store {
           : cur.completedAt;
 
     const nextDue = patch.dueAt !== undefined ? patch.dueAt : cur.dueAt;
-    const resetReminder = patch.dueAt !== undefined && patch.dueAt !== cur.dueAt;
+    const resetReminder = (patch.dueAt !== undefined && patch.dueAt !== cur.dueAt) ||
+      (status === "open" && cur.status !== "open");
 
     if (resetReminder) {
       this.db
@@ -1692,6 +1889,7 @@ export class Store {
   // ==================== PERSISTED NOTIFICATIONS ====================
 
   recordNotification(input: {
+    interaction?: AlertInteraction;
     title: string;
     body: string;
     kind?: NotificationKind;
@@ -1701,8 +1899,8 @@ export class Store {
     const kind: NotificationKind = input.kind ?? "system";
     const info = this.db
       .query(
-        `INSERT INTO notifications (title, body, kind, thread_id, created_at)
-         VALUES (?, ?, ?, ?, ?)`,
+        `INSERT INTO notifications (title, body, kind, thread_id, created_at, interaction_json)
+         VALUES (?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.title.trim(),
@@ -1710,15 +1908,14 @@ export class Store {
         kind,
         input.threadId ?? null,
         createdAt,
+        input.interaction ? JSON.stringify(input.interaction) : null,
       );
     const id = Number(info.lastInsertRowid);
 
     // Keep the table bounded to the latest 250 notifications
-    this.db
-      .query(
-        "DELETE FROM notifications WHERE id <= (SELECT COALESCE(MAX(id), 0) - 250 FROM notifications)",
-      )
-      .run();
+    if (id > 250) {
+      this.db.query("DELETE FROM notifications WHERE id <= ?").run(id - 250);
+    }
 
     return {
       id,
@@ -1726,6 +1923,7 @@ export class Store {
       body: input.body.trim(),
       kind,
       threadId: input.threadId,
+      interaction: input.interaction,
       createdAt,
     };
   }
@@ -1752,18 +1950,32 @@ export class Store {
       )
       .all(safeSince, safeLimit) as Record<string, unknown>[];
 
-    const notifications: AgentNotification[] = rows.map((r) => ({
+    return {
+      latestId: this.getLatestNotificationId(),
+      notifications: rows.map((r) => this.mapNotification(r)),
+    };
+  }
+
+  getNotification(id: number): AgentNotification | null {
+    const row = this.db.query("SELECT * FROM notifications WHERE id = ?")
+      .get(id) as Record<string, unknown> | null;
+    return row ? this.mapNotification(row) : null;
+  }
+
+  updateInteraction(id: number, interaction: AlertInteraction): void {
+    this.db.query("UPDATE notifications SET interaction_json = ? WHERE id = ?")
+      .run(JSON.stringify(interaction), id);
+  }
+
+  private mapNotification(r: Record<string, unknown>): AgentNotification {
+    return {
       id: Number(r.id),
       title: String(r.title),
       body: String(r.body),
       kind: String(r.kind ?? "system") as NotificationKind,
+      interaction: r.interaction_json ? JSON.parse(String(r.interaction_json)) : undefined,
       threadId: r.thread_id ? String(r.thread_id) : undefined,
       createdAt: String(r.created_at),
-    }));
-
-    return {
-      latestId: this.getLatestNotificationId(),
-      notifications,
     };
   }
 
@@ -1927,9 +2139,10 @@ export class Store {
 
   findMcpServerByName(name: string): McpServerState | null {
     const lower = name.trim().toLowerCase();
-    return (
-      this.listMcpServers().find((s) => s.name.toLowerCase() === lower) ?? null
-    );
+    const row = this.db
+      .query("SELECT * FROM mcp_servers WHERE lower(name) = ? LIMIT 1")
+      .get(lower) as Record<string, unknown> | null;
+    return row ? this.mapMcpServer(row) : null;
   }
 
   createMcpServer(input: {
@@ -2357,9 +2570,12 @@ export class Store {
   markMemorySignalsProcessed(ids: string[]): void {
     if (ids.length === 0) return;
     const stmt = this.db.query("UPDATE memory_signals SET processed = 1 WHERE id = ?");
-    for (const id of ids) {
-      stmt.run(id);
-    }
+    const tx = this.db.transaction((list: string[]) => {
+      for (const id of list) {
+        stmt.run(id);
+      }
+    });
+    tx(ids);
   }
 
   // ==================== OBSERVABILITY TRACES ====================
@@ -2405,8 +2621,8 @@ export class Store {
     this.db
       .query(
         `INSERT INTO run_traces
-         (id, kind, trigger, surface, provider, model, effort, thread_id, goal_id, schedule_id, status, duration_ms, summary, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 0, ?, ?)`,
+         (id, kind, trigger, surface, provider, model, effort, thread_id, goal_id, schedule_id, status, duration_ms, summary, created_at, simulated)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 0, ?, ?, ?)`,
       )
       .run(
         id,
@@ -2421,6 +2637,7 @@ export class Store {
         input.scheduleId ?? null,
         input.summary?.trim() ?? "",
         now,
+        Number(this.traceDemo),
       );
     const row = this.db
       .query("SELECT * FROM run_traces WHERE id = ?")
@@ -2498,7 +2715,7 @@ export class Store {
     startOfDay.setHours(0, 0, 0, 0);
     const row = this.db
       .query(
-        "SELECT COALESCE(SUM(cost_usd), 0) as total FROM run_traces WHERE created_at >= ? AND cost_usd IS NOT NULL",
+        "SELECT COALESCE(SUM(cost_usd), 0) as total FROM run_traces WHERE created_at >= ? AND cost_usd IS NOT NULL AND simulated=0",
       )
       .get(startOfDay.toISOString()) as { total: number } | null;
     return Number(row?.total ?? 0);

@@ -1,4 +1,5 @@
 import { notifyAndroid } from "./androidBridge";
+import type { AlertInteraction } from "@agente-proactivo/shared";
 
 /**
  * Dispatches a native Android notification, Windows Toast via Tauri v2,
@@ -8,8 +9,9 @@ export async function sendDesktopNotification(
   title: string,
   body: string,
   id?: number,
+  interaction?: AlertInteraction,
 ): Promise<void> {
-  if (notifyAndroid(title, body, id)) {
+  if (notifyAndroid(title, body, id, interaction)) {
     return;
   }
 

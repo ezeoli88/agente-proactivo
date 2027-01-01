@@ -1,3 +1,7 @@
+import type { AlertInteraction, ProactivityState } from "./proactivity";
+import type { Mission } from "./missions";
+import type { PreferenceState } from "./preferences";
+
 export type BotMood =
   | "idle"
   | "thinking"
@@ -314,6 +318,7 @@ export interface MemorySignal {
 export type ScheduleKind = "cron" | "once";
 export type ScheduleOrigin = "user" | "agent" | "system";
 export type ScheduleAction =
+  | "inbox_task"
   | "orchestrator_prompt"
   | "dreaming"
   | "github_scan"
@@ -531,6 +536,7 @@ export type TraceKind =
   | "briefing";
 
 export type TraceTrigger =
+  | "mission"
   | "user"
   | "github"
   | "schedule"
@@ -590,6 +596,9 @@ export interface RuntimeState {
 }
 
 export interface DaemonSnapshot {
+  missions: Mission[];
+  proactivity: ProactivityState;
+  preferences?: PreferenceState;
   config: BotConfig;
   mood: BotMood;
   remote: RemoteAccessInfo;
@@ -611,6 +620,10 @@ export interface DaemonSnapshot {
 }
 
 export type NotificationKind =
+  | "automation"
+  | "commitment"
+  | "digest"
+  | "approval"
   | "schedule"
   | "task_due"
   | "goal"
@@ -621,6 +634,7 @@ export type NotificationKind =
   | "system";
 
 export interface AgentNotification {
+  interaction?: AlertInteraction;
   id: number;
   title: string;
   body: string;
@@ -630,6 +644,9 @@ export interface AgentNotification {
 }
 
 export type DaemonEvent =
+  | { type: "mission.updated"; data: Mission }
+  | { type: "proactivity.updated"; data: ProactivityState }
+  | { type: "preferences.updated"; data: PreferenceState }
   | { type: "snapshot"; data: DaemonSnapshot }
   | { type: "config.updated"; data: BotConfig }
   | { type: "remote.updated"; data: RemoteAccessInfo }
@@ -655,6 +672,7 @@ export type DaemonEvent =
   | {
       type: "notification";
       data: {
+        interaction?: AlertInteraction;
         id?: number;
         title: string;
         body: string;

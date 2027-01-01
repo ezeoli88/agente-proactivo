@@ -30,7 +30,10 @@ export async function createIsolatedWorktree(params: {
   const baseRef = params.ref || "HEAD";
   const res = await runCommand(
     "git",
-    ["worktree", "add", "-b", branch, targetDir, baseRef],
+    [
+      ...(process.platform === "win32" ? ["-c", "core.longpaths=true"] : []),
+      "worktree", "add", "-b", branch, targetDir, baseRef,
+    ],
     { cwd: params.repoLocalPath, timeoutMs: 30_000 },
   );
 

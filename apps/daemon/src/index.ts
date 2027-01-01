@@ -14,11 +14,20 @@ import {
   authorizeRemoteRequest,
   createHttpApp,
   createSnapshot,
+  trustedSurface,
 } from "./server";
 
 interface WsClientData {
+  includePreferences: boolean;
+  minimal: boolean;
   id: string;
 }
+
+const MINIMAL_WS_EVENTS = new Set([
+  "config.updated",
+  "mood.changed",
+  "proactivity.updated",
+]);
 
 const runtime = loadRuntimeConfig();
 const store = new Store(runtime.dbPath);
@@ -65,6 +74,7 @@ const poller = new GitHubPoller(
   () => events.emit({ type: "watched.updated", data: store.listWatched() }),
 );
 const scheduler = new AgentScheduler(store, {
+  onProactivityTick: (now) => orchestrator.proactivity.tick(now),
   onScheduleDue: (sch) => orchestrator.handleScheduleExecution(sch),
   onGoalDue: (goal) => orchestrator.handleGoalReview(goal, "goal"),
   onTaskDue: (task) => orchestrator.handleDueTask(task),
@@ -100,8 +110,12 @@ const app = createHttpApp(deps);
 const wsClients = new Set<ServerWebSocket<WsClientData>>();
 
 events.subscribe((event) => {
-  const frame = JSON.stringify(event);
+  if (wsClients.size === 0) return;
+  let frame: string | null = null;
   for (const ws of wsClients) {
+    if (ws.data.minimal && !MINIMAL_WS_EVENTS.has(event.type)) continue;
+    if (event.type === "preferences.updated" && !ws.data.includePreferences) continue;
+    if (frame === null) frame = JSON.stringify(event);
     try {
       ws.send(frame);
     } catch {
@@ -112,6 +126,8 @@ events.subscribe((event) => {
 
 const server = Bun.serve<WsClientData>({
   port: runtime.port,
+  // Keep SSE alive between 25s heartbeats and allow slow, confirmed provider calls.
+  idleTimeout: 130,
   hostname: "0.0.0.0",
   fetch(req, srv) {
     const url = new URL(req.url);
@@ -130,7 +146,11 @@ const server = Bun.serve<WsClientData>({
         });
       }
       const upgraded = srv.upgrade(req, {
-        data: { id: crypto.randomUUID() },
+        data: {
+          id: crypto.randomUUID(),
+          includePreferences: trustedSurface(req.headers.get("origin")),
+          minimal: url.searchParams.get("scope") === "minimal",
+        },
       });
       if (upgraded) return undefined;
       return new Response("WebSocket upgrade failed", { status: 400 });
@@ -142,12 +162,29 @@ const server = Bun.serve<WsClientData>({
     return app.fetch(wrappedReq);
   },
   websocket: {
+    perMessageDeflate: true,
     open(ws) {
       wsClients.add(ws);
+      if (ws.data.minimal) {
+        const config = store.getConfig();
+        ws.send(
+          JSON.stringify({
+            type: "snapshot",
+            data: {
+              config,
+              mood: orchestrator.getMood(),
+              proactivity: {
+                settings: orchestrator.proactivity.attention.settings,
+              },
+            },
+          }),
+        );
+        return;
+      }
       ws.send(
         JSON.stringify({
           type: "snapshot",
-          data: createSnapshot(deps),
+          data: createSnapshot(deps, ws.data.includePreferences),
         }),
       );
     },
@@ -205,6 +242,7 @@ if (runtime.demoMode) {
 }
 
 process.on("SIGINT", () => {
+  orchestrator.missions.deliveries.stopAll();
   connectors.stop();
   scheduler.stop();
   poller.stop();

@@ -197,6 +197,18 @@ body,
   padding: 6px 14px calc(12px + env(safe-area-inset-bottom, 0px));
 }
 
+.app-shell.is-mobile .name-pill,
+.app-shell.is-mobile .float-circle-btn {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background: var(--bg-glass-strong);
+}
+
+.app-shell.is-mobile .modal-backdrop {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
 /* ==================== FLOATING TOP OVERLAY ==================== */
 
 .top-float-mist {
@@ -495,7 +507,13 @@ body,
 .orch-scroll {
   flex: 1;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 0 28px 16px;
+}
+
+.orch-msg-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 76px;
 }
 
 .orch-stream {
@@ -774,6 +792,7 @@ body,
 /* ==================== RIGHT PANEL ==================== */
 
 .rail-topbar {
+  container: rail-nav / inline-size;
   height: 48px;
   padding: 0 14px;
   border-bottom: 1px solid var(--hairline);
@@ -787,12 +806,32 @@ body,
 .thread-list {
   flex: 1;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
+
+.missions-link {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex: none;
+  padding: 12px 16px;
+  color: var(--ink-1);
+  background: var(--bg-subbar);
+  border: 0;
+  border-bottom: 1px solid var(--hairline);
+  cursor: pointer;
+  font: 500 13px var(--font-sans);
+}
+.missions-link:hover { background: var(--bg-hover); }
+.missions-link span:first-of-type { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: right; color: var(--ink-2); font-size: 12px; font-weight: 400; }
+.missions-link span:last-child { font-size: 18px; line-height: 1; }
 
 .thread-row {
   padding: 14px 16px;
   border-bottom: 1px solid var(--hairline);
   transition: background-color 140ms ease;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 68px;
 }
 .thread-row:hover {
   background: var(--bg-row-hover);
@@ -923,6 +962,13 @@ body,
 .rail-tab.active {
   background: var(--bg-active);
   color: var(--ink-1);
+}
+@container rail-nav (max-width: 414px) {
+  .rail-tab { padding-inline: 5px; gap: 3px; }
+}
+@container rail-nav (max-width: 376px) {
+  .rail-tab { padding-inline: 4px; font-size: 11px; }
+  .rail-tab .mono { display: none; }
 }
 
 .memory-editor {
@@ -1091,11 +1137,9 @@ body,
 @keyframes streamWordIn {
   from {
     opacity: 0;
-    filter: blur(2.6px);
   }
   to {
     opacity: 1;
-    filter: blur(0);
   }
 }
 

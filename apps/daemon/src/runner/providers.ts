@@ -19,6 +19,8 @@ export interface ProviderRunInput {
   systemPrompt?: string;
   agyMcpAllowRules?: string[];
   demoMode?: boolean;
+  demoResult?: string;
+  mission?: boolean;
   catalogs?: Partial<ModelCatalogMap>;
   signal?: AbortSignal;
 }
@@ -71,6 +73,7 @@ export interface ProviderRunResult {
 export function buildProviderCommand(input: ProviderRunInput): {
   binary: string;
   args: string[];
+  stdin?: string;
 } {
   const spec = PROVIDERS[input.provider];
   const { modelArg, effortArg } = resolveCliModelInvocation(
@@ -123,6 +126,13 @@ export function buildProviderCommand(input: ProviderRunInput): {
     }
     if (input.readOnly || input.orchestratorMode) {
       args.push("--sandbox", "read-only");
+    } else if (input.mission) {
+      args.push("--sandbox", "workspace-write");
+    }
+    // Keep structured, multi-line mission reports out of Windows .cmd command lines.
+    if (input.mission) {
+      args.push("--skip-git-repo-check", "-");
+      return { binary: spec.binary, args, stdin: input.prompt };
     }
     args.push("--skip-git-repo-check", input.prompt);
     return { binary: spec.binary, args };
@@ -159,6 +169,7 @@ export function buildProviderCommand(input: ProviderRunInput): {
 
   // opencode
   const args = ["run", "--format", "json", "-m", modelArg];
+  if (input.mission) return { binary: spec.binary, args, stdin: input.prompt };
   if (input.sessionId) {
     args.push("--session", input.sessionId);
   }
@@ -446,7 +457,7 @@ export async function runProviderTurn(
   input: ProviderRunInput,
   callbacks: ProviderRunCallbacks = {},
 ): Promise<ProviderRunResult> {
-  const { binary, args } = buildProviderCommand(input);
+  const { binary, args, stdin } = buildProviderCommand(input);
   const installed = Boolean(Bun.which(binary));
 
   // If binary is missing or AGENTE_DEMO_MODE=1, return a transparent, non-crashing response
@@ -485,7 +496,17 @@ export async function runProviderTurn(
           );
 
         let text: string;
-        if (/\bvigila\s+todos\b/i.test(userText)) {
+        if (/\b(?:cre[aá]|arm[aá]|prepar[aá])(?:me)?\s+(?:una\s+)?misi[oó]n\b/i.test(userText)) {
+          const action = {
+            action: "mission_draft",
+            title: userText.slice(0, 100),
+            objective: userText.slice(0, 2400),
+            criteria: "Verificar la entrega con evidencia del resultado.",
+          };
+          text = `Preparé un borrador de demostración en Misiones.\n\n<app_action>${JSON.stringify(action)}</app_action>`;
+        } else if (/\b(si|cuando)\b.*factura/i.test(userText)) {
+          text = 'Preparé un borrador de ejemplo. Podés probarlo y activarlo en Proactividad.\n\n<app_action>{"action":"rule_draft","name":"Revisar facturas","trigger":"gmail.received","contains":"factura","effect":"task","template":"Revisar {titulo}","delayHours":24}</app_action>';
+        } else if (/\bvigila\s+todos\b/i.test(userText)) {
           text =
             'Listo, agregué todos tus repositorios activos de GitHub a vigilancia.\n\n<app_action>{"action":"watch_all_repos","includeArchived":false,"includePrivate":true}</app_action>';
         } else if (/\bguarda.*memoria|recuerda\s+que\b/i.test(userText)) {
@@ -554,6 +575,10 @@ export async function runProviderTurn(
         };
       }
       callbacks.onToolResult?.("Análisis completado en modo demo.", false);
+      if (input.demoResult) {
+        return { sessionId: fakeSession, finalText: input.demoResult, exitCode: 0,
+          durationMs: Date.now() - started, usedFallback: true };
+      }
       const text = `[Modo demo] Procesé tu mensaje con \`${input.provider} / ${input.model}\` (esfuerzo \`${input.effort}\`). Cuando corras el daemon en tu Windows con \`${binary}\` instalado, este hilo ejecutará la CLI real con \`--resume ${fakeSession}\`.`;
       callbacks.onAssistantText?.(text);
       return {
@@ -624,6 +649,7 @@ export async function runProviderTurn(
     },
     {
       cwd: input.cwd,
+      stdin,
       env: input.provider === "agy" ? { AGY_UNATTENDED: "1" } : undefined,
       signal: input.signal,
     },

@@ -53,6 +53,35 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rootContainer: FrameLayout
     private var webView: WebView? = null
     private var pairingView: View? = null
+    @Volatile
+    private var cachedPairingJson: String? = null
+
+    override fun onResume() {
+        super.onResume()
+        webView?.let { wv ->
+            wv.resumeTimers()
+            wv.onResume()
+        }
+    }
+
+    override fun onPause() {
+        webView?.let { wv ->
+            wv.onPause()
+            wv.pauseTimers()
+        }
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        webView?.let { wv ->
+            rootContainer.removeView(wv)
+            wv.removeJavascriptInterface("AgenteAndroid")
+            wv.stopLoading()
+            wv.destroy()
+        }
+        webView = null
+        super.onDestroy()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -142,15 +171,13 @@ class MainActivity : AppCompatActivity() {
                 .putString(KEY_TOKEN, bundled.second)
                 .putString(KEY_BUNDLED_SIG, sig)
                 .apply()
+            NotificationHelper.updateCachedPairingConfig(bundled.first, bundled.second)
+            cachedPairingJson = null
         }
     }
 
-    private fun loadPairingConfig(): Pair<String, String> {
-        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val url = prefs.getString(KEY_URL, "").orEmpty().trim()
-        val token = prefs.getString(KEY_TOKEN, "").orEmpty().trim()
-        return url to token
-    }
+    private fun loadPairingConfig(): Pair<String, String> =
+        NotificationHelper.loadPairingConfig(this)
 
     private fun savePairingConfig(url: String, token: String) {
         val cleanUrl = url.trim().trimEnd('/')
@@ -160,6 +187,8 @@ class MainActivity : AppCompatActivity() {
             .putString(KEY_URL, cleanUrl)
             .putString(KEY_TOKEN, cleanToken)
             .apply()
+        NotificationHelper.updateCachedPairingConfig(cleanUrl, cleanToken)
+        cachedPairingJson = null
         AgentNotificationService.start(this, reconnect = true)
     }
 
@@ -178,12 +207,17 @@ class MainActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
             )
             setBackgroundColor(Color.parseColor("#111113"))
+            setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            overScrollMode = View.OVER_SCROLL_NEVER
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                 cacheMode = WebSettings.LOAD_DEFAULT
                 mediaPlaybackRequiresUserGesture = false
+                builtInZoomControls = false
+                displayZoomControls = false
+                setSupportZoom(false)
             }
             addJavascriptInterface(AndroidBridge(), "AgenteAndroid")
             webChromeClient = WebChromeClient()
@@ -192,7 +226,14 @@ class MainActivity : AppCompatActivity() {
                     view: WebView,
                     request: WebResourceRequest,
                 ): WebResourceResponse? {
-                    return assetLoader.shouldInterceptRequest(request.url)
+                    val resp = assetLoader.shouldInterceptRequest(request.url) ?: return null
+                    val path = request.url.path.orEmpty()
+                    if (path.startsWith("/assets/www/assets/")) {
+                        val headers = HashMap(resp.responseHeaders ?: emptyMap())
+                        headers["Cache-Control"] = "public, max-age=31536000, immutable"
+                        resp.responseHeaders = headers
+                    }
+                    return resp
                 }
 
                 override fun shouldOverrideUrlLoading(
@@ -496,11 +537,14 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getPairingConfig(): String {
+            cachedPairingJson?.let { return it }
             val (url, token) = loadPairingConfig()
-            return JSONObject().apply {
+            val serialized = JSONObject().apply {
                 put("url", url)
                 put("token", token)
             }.toString()
+            cachedPairingJson = serialized
+            return serialized
         }
 
         @JavascriptInterface
@@ -523,6 +567,12 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun notifyWithId(title: String, body: String, id: Long) {
             NotificationHelper.showAlertNotification(this@MainActivity, title, body, id)
+        }
+
+        @JavascriptInterface
+        fun notifyInteractive(title: String, body: String, id: Long, interaction: String) {
+            val meta = runCatching { JSONObject(interaction) }.getOrNull()
+            NotificationHelper.showAlertNotification(this@MainActivity, title, body, id, meta)
         }
 
         @JavascriptInterface

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import type { MissionEntry } from "./components/MissionsDialog";
 import {
   createEmptyPersonalContext,
   createFallbackCatalogMap,
@@ -7,28 +8,50 @@ import {
   type AgentThread,
   type BotConfig,
   type BotMood,
+  type ConnectorConfig,
+  type ConnectorId,
   type ConnectorState,
+  type ConnectorTransport,
   type DaemonEvent,
   type DaemonSnapshot,
+  type DiscoveredMcpServer,
+  type EffortLevel,
+  type GoalStatus,
+  type LifeDomain,
   type McpServerState,
+  type McpTransport,
   type MemoryFile,
+  type MemoryFileName,
+  type Mission,
   type ModelCatalogMap,
   type OrchestratorMessage,
   type PersonalContextSnapshot,
   type PersonalTask,
+  type PreferenceState,
+  type ProactivityState,
+  type ProviderId,
   type RemoteAccessInfo,
   type RunTrace,
   type RuntimeState,
+  type ScheduleKind,
+  type TaskPriority,
+  type TaskStatus,
   type WatchedTarget,
 } from "@agente-proactivo/shared";
 import { OrchestratorPane } from "./components/OrchestratorPane";
-import { SettingsModal } from "./components/SettingsModal";
-import { ThreadsRail } from "./components/ThreadsRail";
 import { isAndroidApp, setAndroidTheme } from "./lib/androidBridge";
 import { connectDaemonStream, daemonApi } from "./lib/api";
 import { sendDesktopNotification } from "./lib/notifications";
+import { isTauriEnv, tauriListen } from "./lib/tauri";
 
 const STORAGE_THEME_KEY = "agente_proactivo_theme";
+const MissionsDialog = lazy(() => import("./components/MissionsDialog"));
+const SettingsModal = lazy(() =>
+  import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal })),
+);
+const ThreadsRail = lazy(() =>
+  import("./components/ThreadsRail").then((m) => ({ default: m.ThreadsRail })),
+);
 
 const FALLBACK_CONFIG: BotConfig = {
   name: "Koda",
@@ -89,7 +112,18 @@ export function App() {
   const [runtime, setRuntime] = useState<RuntimeState>(FALLBACK_RUNTIME);
   const [watched, setWatched] = useState<WatchedTarget[]>([]);
   const [goals, setGoals] = useState<AgentGoal[]>([]);
+  const [missions, setMissions] = useState<Mission[]>([]);
+  const [missionEntry, setMissionEntry] = useState<MissionEntry | null>(null);
+  const syncMission = useCallback((m: Mission) => {
+    setMissions((prev) => {
+      const old = prev.find((row) => row.id === m.id);
+      if (old && old.updatedAt > m.updatedAt) return prev;
+      return [m, ...prev.filter((row) => row.id !== m.id)];
+    });
+  }, []);
   const [tasks, setTasks] = useState<PersonalTask[]>([]);
+  const [proactivity, setProactivity] = useState<ProactivityState>();
+  const [preferences, setPreferences] = useState<PreferenceState>();
   const [schedules, setSchedules] = useState<AgentSchedule[]>([]);
   const [memory, setMemory] = useState<MemoryFile[]>([]);
   const [connectors, setConnectors] = useState<ConnectorState[]>([]);
@@ -122,6 +156,10 @@ export function App() {
     }
     return true;
   });
+
+  const resolvedDarkRef = useRef(resolvedDark);
+  resolvedDarkRef.current = resolvedDark;
+  const snapshotReceivedRef = useRef(false);
 
   useEffect(() => {
     const mode = config.theme ?? "dark";
@@ -156,14 +194,15 @@ export function App() {
   }, [config.theme]);
 
   useEffect(() => {
-    const onResize = () => {
-      setIsMobileViewport(isAndroidApp() || window.innerWidth <= 720);
-    };
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
+    if (isAndroidApp()) return;
+    const mq = window.matchMedia("(max-width: 720px)");
+    const onChange = () => setIsMobileViewport(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
   }, []);
 
   const applySnapshot = useCallback((snap: DaemonSnapshot) => {
+    snapshotReceivedRef.current = true;
     setConfig(snap.config);
     setMood(snap.mood);
     setRemote(snap.remote);
@@ -173,6 +212,9 @@ export function App() {
     setWatched(snap.watched);
     setGoals(snap.goals ?? []);
     setTasks(snap.tasks ?? []);
+    setProactivity(snap.proactivity);
+    setPreferences(snap.preferences);
+    setMissions(snap.missions ?? []);
     setSchedules(snap.schedules ?? []);
     setMemory(snap.memory ?? []);
     setConnectors(snap.connectors ?? []);
@@ -212,6 +254,15 @@ export function App() {
           break;
         case "tasks.updated":
           setTasks(ev.data);
+          break;
+        case "mission.updated":
+          syncMission(ev.data);
+          break;
+        case "proactivity.updated":
+          setProactivity(ev.data);
+          break;
+        case "preferences.updated":
+          setPreferences(ev.data);
           break;
         case "schedules.updated":
           setSchedules(ev.data);
@@ -286,40 +337,71 @@ export function App() {
         case "thread.stream":
           setThreadStreams((prev) => {
             if (ev.data.done) {
+              if (!(ev.data.threadId in prev)) return prev;
               const next = { ...prev };
               delete next[ev.data.threadId];
               return next;
             }
+            if (prev[ev.data.threadId] === ev.data.text) return prev;
             return { ...prev, [ev.data.threadId]: ev.data.text };
           });
           break;
         case "notification":
-          void sendDesktopNotification(ev.data.title, ev.data.body, ev.data.id);
+          void sendDesktopNotification(
+            ev.data.title,
+            ev.data.body,
+            ev.data.id,
+            ev.data.interaction,
+          );
           break;
       }
     },
-    [applySnapshot],
+    [applySnapshot, syncMission],
   );
 
+  // Single-snapshot startup: WebSocket delivers the initial snapshot immediately on open;
+  // HTTP GET /api/snapshot only runs as fallback if WS has not hydrated within 1200ms.
   useEffect(() => {
-    void daemonApi
-      .getSnapshot()
-      .then((snap) => {
-        applySnapshot(snap);
-        setConnected(true);
-      })
-      .catch(() => {
-        setConnected(false);
-      });
+    snapshotReceivedRef.current = false;
+    const stopWs = connectDaemonStream(handleEvent, setConnected);
+    const fallbackTimer = setTimeout(() => {
+      if (snapshotReceivedRef.current) return;
+      void daemonApi
+        .getSnapshot()
+        .then((snap) => {
+          if (!snapshotReceivedRef.current) {
+            applySnapshot(snap);
+            setConnected(true);
+          }
+        })
+        .catch(() => {
+          setConnected(false);
+        });
+    }, 1200);
 
-    return connectDaemonStream(handleEvent, setConnected);
+    return () => {
+      clearTimeout(fallbackTimer);
+      stopWs();
+    };
   }, [applySnapshot, handleEvent, connEpoch]);
+
+  useEffect(() => {
+    if (!isTauriEnv()) return;
+    const event = tauriListen<boolean>("sphere-open", ({ payload }) => {
+      setSettingsOpen(false);
+      setMissionEntry(payload ? {} : null);
+      if (!payload && isMobileViewport) setRightVisible(false);
+    });
+    return () => {
+      void event.then((off) => off());
+    };
+  }, [isMobileViewport]);
 
   useEffect(() => {
     document.title = `${config.name} — Agente Proactivo`;
   }, [config.name]);
 
-  const updateConfig = async (patch: Partial<BotConfig>) => {
+  const updateConfig = useCallback(async (patch: Partial<BotConfig>) => {
     setConfig((prev) => ({ ...prev, ...patch }));
     try {
       const res = await daemonApi.updateConfig(patch);
@@ -328,7 +410,7 @@ export function App() {
     } catch {
       // will resync on reconnect
     }
-  };
+  }, []);
 
   const refreshModels = useCallback(async () => {
     try {
@@ -338,6 +420,226 @@ export function App() {
     } catch {
       // ignore if daemon unreachable
     }
+  }, []);
+
+  // Stable callbacks to prevent unnecessary child re-renders across panes
+  const handleRename = useCallback((name: string) => void updateConfig({ name }), [updateConfig]);
+  const handleToggleTheme = useCallback(
+    () => void updateConfig({ theme: resolvedDarkRef.current ? "light" : "dark" }),
+    [updateConfig],
+  );
+  const handleKillSwitch = useCallback(() => void daemonApi.killSwitch(), []);
+  const handleResumeRuntime = useCallback(() => void daemonApi.resumeRuntime(), []);
+  const handleCancelQueuedMessage = useCallback(
+    (id: string) => void daemonApi.cancelQueuedOrchestratorMessage(id),
+    [],
+  );
+  const handleOpenSettings = useCallback(() => setSettingsOpen(true), []);
+  const handleCloseSettings = useCallback(() => setSettingsOpen(false), []);
+  const handleToggleRightPanel = useCallback(() => setRightVisible((v) => !v), []);
+  const handleHideRightPanel = useCallback(() => setRightVisible(false), []);
+  const handleChangeDefaults = useCallback(
+    (next: { provider: ProviderId; model: string; effort: EffortLevel }) =>
+      void updateConfig(next),
+    [updateConfig],
+  );
+  const handleSendMessage = useCallback(
+    (text: string) => void daemonApi.sendOrchestratorMessage(text),
+    [],
+  );
+  const handleOpenThreadFromChat = useCallback((id: string) => {
+    setRightVisible(true);
+    setOpenThreadId(id);
+  }, []);
+  const handleTriggerDecision = useCallback(
+    (messageId: string) => void daemonApi.triggerDecision(messageId),
+    [],
+  );
+  const handleRejectDecision = useCallback(
+    (messageId: string) => void daemonApi.rejectDecision(messageId),
+    [],
+  );
+  const handleOpenThread = useCallback((id: string) => setOpenThreadId(id), []);
+  const handleCloseThread = useCallback(() => setOpenThreadId(null), []);
+  const handleCreateThread = useCallback(() => {
+    void daemonApi.createThread().then((t) => setOpenThreadId(t.id));
+  }, []);
+  const handleCancelThread = useCallback((id: string) => void daemonApi.cancelThread(id), []);
+  const handleCancelQueuedThreadMessage = useCallback(
+    (threadId: string, id: string) =>
+      void daemonApi.cancelQueuedThreadMessage(threadId, id),
+    [],
+  );
+  const handleSendThreadMessage = useCallback(
+    (
+      id: string,
+      text: string,
+      override: { provider: ProviderId; model: string; effort: EffortLevel },
+    ) => void daemonApi.sendThreadMessage(id, text, override),
+    [],
+  );
+  const handleUpdateThreadConfig = useCallback(
+    (
+      id: string,
+      patch: Partial<{
+        provider: ProviderId;
+        model: string;
+        effort: EffortLevel;
+        status: "running" | "done" | "cancelled";
+      }>,
+    ) => void daemonApi.updateThread(id, patch),
+    [],
+  );
+  const handleApproveThread = useCallback((id: string) => void daemonApi.approveThread(id), []);
+  const handleRejectThread = useCallback((id: string) => void daemonApi.rejectThread(id), []);
+  const handleAddWatched = useCallback(
+    (spec: string, localPath?: string) => void daemonApi.addWatched(spec, localPath),
+    [],
+  );
+  const handleRemoveWatched = useCallback((id: string) => void daemonApi.removeWatched(id), []);
+  const handleScanNow = useCallback(() => daemonApi.scanNow().then(() => undefined), []);
+  const handleAskRepo = useCallback((repo: string, prNumber: number | null) => {
+    const label = prNumber ? `${repo} #${prNumber}` : repo;
+    void daemonApi.sendOrchestratorMessage(`Revisa el estado actual de ${label}`);
+  }, []);
+  const handleCreateGoal = useCallback(
+    async (input: {
+      title: string;
+      successCriteria?: string;
+      domain?: LifeDomain;
+      repo?: string | null;
+      cadenceMinutes?: number;
+    }) => {
+      await daemonApi.createGoal(input);
+    },
+    [],
+  );
+  const handleUpdateGoal = useCallback(async (id: string, patch: { status?: GoalStatus }) => {
+    await daemonApi.updateGoal(id, patch);
+  }, []);
+  const handleDeleteGoal = useCallback(async (id: string) => {
+    await daemonApi.deleteGoal(id);
+  }, []);
+  const handleRunGoal = useCallback(async (id: string) => {
+    await daemonApi.runGoal(id);
+  }, []);
+  const handleCreateTask = useCallback(
+    async (input: {
+      title: string;
+      domain?: LifeDomain;
+      priority?: TaskPriority;
+      dueAt?: string | null;
+    }) => {
+      await daemonApi.createTask(input);
+    },
+    [],
+  );
+  const handleUpdateTask = useCallback(
+    async (id: string, patch: Partial<{ status: TaskStatus; priority: TaskPriority }>) => {
+      await daemonApi.updateTask(id, patch);
+    },
+    [],
+  );
+  const handleDeleteTask = useCallback(async (id: string) => {
+    await daemonApi.deleteTask(id);
+  }, []);
+  const handleUpdateConnector = useCallback(
+    async (
+      id: ConnectorId,
+      patch: Partial<{
+        enabled: boolean;
+        transport: ConnectorTransport;
+        syncIntervalMs: number;
+        config: Partial<ConnectorConfig>;
+      }>,
+    ) => {
+      await daemonApi.updateConnector(id, patch);
+    },
+    [],
+  );
+  const handleSyncConnector = useCallback(async (id: ConnectorId) => {
+    await daemonApi.syncConnector(id);
+  }, []);
+  const handleSyncAllConnectors = useCallback(async () => {
+    await daemonApi.syncAllConnectors();
+  }, []);
+  const handleRunBriefingNow = useCallback(async () => {
+    await daemonApi.runBriefingNow();
+  }, []);
+  const handleCreateMcpServer = useCallback(
+    async (input: {
+      name: string;
+      transport: McpTransport;
+      url?: string | null;
+      command?: string | null;
+      args?: string[];
+    }) => {
+      await daemonApi.createMcpServer(input);
+    },
+    [],
+  );
+  const handleUpdateMcpServer = useCallback(
+    async (id: string, patch: Partial<{ enabled: boolean; autoApproveReadOnly: boolean }>) => {
+      await daemonApi.updateMcpServer(id, patch);
+    },
+    [],
+  );
+  const handleDeleteMcpServer = useCallback(async (id: string) => {
+    await daemonApi.deleteMcpServer(id);
+  }, []);
+  const handleRefreshMcpServer = useCallback(async (id: string) => {
+    await daemonApi.refreshMcpServer(id);
+  }, []);
+  const handleSyncAgyMcpServers = useCallback(async () => {
+    await daemonApi.syncAgyMcpServers();
+  }, []);
+  const handleDiscoverMcpServers = useCallback(async () => {
+    const res = await daemonApi.discoverMcpServers();
+    return res.discovered;
+  }, []);
+  const handleImportMcpServer = useCallback(async (entry: DiscoveredMcpServer) => {
+    await daemonApi.importMcpServer(entry);
+  }, []);
+  const handleCreateSchedule = useCallback(
+    async (input: {
+      title: string;
+      prompt: string;
+      kind: ScheduleKind;
+      cronExpr?: string | null;
+      runAt?: string | null;
+    }) => {
+      await daemonApi.createSchedule(input);
+    },
+    [],
+  );
+  const handleToggleSchedule = useCallback(async (id: string, enabled: boolean) => {
+    await daemonApi.updateSchedule(id, { enabled });
+  }, []);
+  const handleDeleteSchedule = useCallback(async (id: string) => {
+    await daemonApi.deleteSchedule(id);
+  }, []);
+  const handleRunSchedule = useCallback(async (id: string) => {
+    await daemonApi.runSchedule(id);
+  }, []);
+  const handleSaveMemory = useCallback(async (name: MemoryFileName, content: string) => {
+    await daemonApi.saveMemoryFile(name, content);
+  }, []);
+  const handleRunDreaming = useCallback(async () => {
+    const res = await daemonApi.runDreaming();
+    return res.summary;
+  }, []);
+  const handleRotateToken = useCallback(() => {
+    void daemonApi.rotateToken().then((res) => {
+      setConfig(res.config);
+      setRemote(res.remote);
+    });
+  }, []);
+  const handleReconnect = useCallback(() => setConnEpoch((n) => n + 1), []);
+  const handleCloseMissions = useCallback(() => setMissionEntry(null), []);
+  const handleMissionThread = useCallback((id: string) => {
+    setMissionEntry(null);
+    setRightVisible(true);
+    setOpenThreadId(id);
   }, []);
 
   const showChatPane = !isMobileViewport || !rightVisible;
@@ -356,180 +658,120 @@ export function App() {
           streamingText={orchestratorStream}
           messages={messages}
           threads={threads}
-          onRename={(name) => void updateConfig({ name })}
-          onToggleTheme={() =>
-            void updateConfig({ theme: resolvedDark ? "light" : "dark" })
-          }
-          onKillSwitch={() => void daemonApi.killSwitch()}
-          onResumeRuntime={() => void daemonApi.resumeRuntime()}
-          onCancelQueuedMessage={(id) =>
-            void daemonApi.cancelQueuedOrchestratorMessage(id)
-          }
-          onOpenSettings={() => setSettingsOpen(true)}
-          onToggleRightPanel={() => setRightVisible((v) => !v)}
+          onRename={handleRename}
+          onToggleTheme={handleToggleTheme}
+          onKillSwitch={handleKillSwitch}
+          onResumeRuntime={handleResumeRuntime}
+          onCancelQueuedMessage={handleCancelQueuedMessage}
+          onOpenSettings={handleOpenSettings}
+          onToggleRightPanel={handleToggleRightPanel}
           onRefreshModels={refreshModels}
-          onChangeDefaults={(next) => void updateConfig(next)}
-          onSendMessage={(text) => {
-            void daemonApi.sendOrchestratorMessage(text);
-          }}
-          onOpenThread={(id) => {
-            setRightVisible(true);
-            setOpenThreadId(id);
-          }}
-          onTriggerDecision={(messageId) =>
-            void daemonApi.triggerDecision(messageId)
-          }
-          onRejectDecision={(messageId) =>
-            void daemonApi.rejectDecision(messageId)
-          }
+          onChangeDefaults={handleChangeDefaults}
+          onSendMessage={handleSendMessage}
+          onOpenThread={handleOpenThreadFromChat}
+          onTriggerDecision={handleTriggerDecision}
+          onRejectDecision={handleRejectDecision}
         />
       )}
 
       {showRightPane && (
-        <ThreadsRail
-          threads={threads}
-          threadStreams={threadStreams}
-          watched={watched}
-          goals={goals}
-          tasks={tasks}
-          schedules={schedules}
-          memory={memory}
-          connectors={connectors}
-          mcpServers={mcpServers}
-          personalContext={personalContext}
-          traces={traces}
-          runtime={runtime}
-          availableClis={availableClis}
-          models={models}
-          remote={remote}
-          openThreadId={openThreadId}
-          onRefreshModels={refreshModels}
-          onOpenThread={(id) => setOpenThreadId(id)}
-          onCloseThread={() => setOpenThreadId(null)}
-          onCreateThread={() => {
-            void daemonApi.createThread().then((t) => setOpenThreadId(t.id));
-          }}
-          onCancelThread={(id) => void daemonApi.cancelThread(id)}
-          onCancelQueuedThreadMessage={(threadId, id) =>
-            void daemonApi.cancelQueuedThreadMessage(threadId, id)
-          }
-          onSendThreadMessage={(id, text, override) =>
-            void daemonApi.sendThreadMessage(id, text, override)
-          }
-          onUpdateThreadConfig={(id, patch) =>
-            void daemonApi.updateThread(id, patch)
-          }
-          onApproveThread={(id) => void daemonApi.approveThread(id)}
-          onRejectThread={(id) => void daemonApi.rejectThread(id)}
-          onAddWatched={(spec, localPath) =>
-            void daemonApi.addWatched(spec, localPath)
-          }
-          onRemoveWatched={(id) => void daemonApi.removeWatched(id)}
-          onScanNow={() => daemonApi.scanNow().then(() => undefined)}
-          onAskRepo={(repo, prNumber) => {
-            const label = prNumber ? `${repo} #${prNumber}` : repo;
-            void daemonApi.sendOrchestratorMessage(
-              `Revisa el estado actual de ${label}`,
-            );
-          }}
-          onCreateGoal={async (input) => {
-            await daemonApi.createGoal(input);
-          }}
-          onUpdateGoal={async (id, patch) => {
-            await daemonApi.updateGoal(id, patch);
-          }}
-          onDeleteGoal={async (id) => {
-            await daemonApi.deleteGoal(id);
-          }}
-          onRunGoal={async (id) => {
-            await daemonApi.runGoal(id);
-          }}
-          onCreateTask={async (input) => {
-            await daemonApi.createTask(input);
-          }}
-          onUpdateTask={async (id, patch) => {
-            await daemonApi.updateTask(id, patch);
-          }}
-          onDeleteTask={async (id) => {
-            await daemonApi.deleteTask(id);
-          }}
-          onUpdateConnector={async (id, patch) => {
-            await daemonApi.updateConnector(id, patch);
-          }}
-          onSyncConnector={async (id) => {
-            await daemonApi.syncConnector(id);
-          }}
-          onSyncAllConnectors={async () => {
-            await daemonApi.syncAllConnectors();
-          }}
-          onRunBriefingNow={async () => {
-            await daemonApi.runBriefingNow();
-          }}
-          onCreateMcpServer={async (input) => {
-            await daemonApi.createMcpServer(input);
-          }}
-          onUpdateMcpServer={async (id, patch) => {
-            await daemonApi.updateMcpServer(id, patch);
-          }}
-          onDeleteMcpServer={async (id) => {
-            await daemonApi.deleteMcpServer(id);
-          }}
-          onRefreshMcpServer={async (id) => {
-            await daemonApi.refreshMcpServer(id);
-          }}
-          onSyncAgyMcpServers={async () => {
-            await daemonApi.syncAgyMcpServers();
-          }}
-          onDiscoverMcpServers={async () => {
-            const res = await daemonApi.discoverMcpServers();
-            return res.discovered;
-          }}
-          onImportMcpServer={async (entry) => {
-            await daemonApi.importMcpServer(entry);
-          }}
-          onAskPrompt={(prompt) => {
-            void daemonApi.sendOrchestratorMessage(prompt);
-          }}
-          onCreateSchedule={async (input) => {
-            await daemonApi.createSchedule(input);
-          }}
-          onToggleSchedule={async (id, enabled) => {
-            await daemonApi.updateSchedule(id, { enabled });
-          }}
-          onDeleteSchedule={async (id) => {
-            await daemonApi.deleteSchedule(id);
-          }}
-          onRunSchedule={async (id) => {
-            await daemonApi.runSchedule(id);
-          }}
-          onSaveMemory={async (name, content) => {
-            await daemonApi.saveMemoryFile(name, content);
-          }}
-          onRunDreaming={async () => {
-            const res = await daemonApi.runDreaming();
-            return res.summary;
-          }}
-          onHidePanel={() => setRightVisible(false)}
-        />
+        <Suspense fallback={null}>
+          <ThreadsRail
+            missions={missions}
+            onMissions={setMissionEntry}
+            proactivity={proactivity}
+            preferences={preferences}
+            threads={threads}
+            threadStreams={threadStreams}
+            watched={watched}
+            goals={goals}
+            tasks={tasks}
+            schedules={schedules}
+            memory={memory}
+            connectors={connectors}
+            mcpServers={mcpServers}
+            personalContext={personalContext}
+            traces={traces}
+            runtime={runtime}
+            availableClis={availableClis}
+            models={models}
+            remote={remote}
+            openThreadId={openThreadId}
+            onRefreshModels={refreshModels}
+            onOpenThread={handleOpenThread}
+            onCloseThread={handleCloseThread}
+            onCreateThread={handleCreateThread}
+            onCancelThread={handleCancelThread}
+            onCancelQueuedThreadMessage={handleCancelQueuedThreadMessage}
+            onSendThreadMessage={handleSendThreadMessage}
+            onUpdateThreadConfig={handleUpdateThreadConfig}
+            onApproveThread={handleApproveThread}
+            onRejectThread={handleRejectThread}
+            onAddWatched={handleAddWatched}
+            onRemoveWatched={handleRemoveWatched}
+            onScanNow={handleScanNow}
+            onAskRepo={handleAskRepo}
+            onCreateGoal={handleCreateGoal}
+            onUpdateGoal={handleUpdateGoal}
+            onDeleteGoal={handleDeleteGoal}
+            onRunGoal={handleRunGoal}
+            onCreateTask={handleCreateTask}
+            onUpdateTask={handleUpdateTask}
+            onDeleteTask={handleDeleteTask}
+            onUpdateConnector={handleUpdateConnector}
+            onSyncConnector={handleSyncConnector}
+            onSyncAllConnectors={handleSyncAllConnectors}
+            onRunBriefingNow={handleRunBriefingNow}
+            onCreateMcpServer={handleCreateMcpServer}
+            onUpdateMcpServer={handleUpdateMcpServer}
+            onDeleteMcpServer={handleDeleteMcpServer}
+            onRefreshMcpServer={handleRefreshMcpServer}
+            onSyncAgyMcpServers={handleSyncAgyMcpServers}
+            onDiscoverMcpServers={handleDiscoverMcpServers}
+            onImportMcpServer={handleImportMcpServer}
+            onAskPrompt={handleSendMessage}
+            onCreateSchedule={handleCreateSchedule}
+            onToggleSchedule={handleToggleSchedule}
+            onDeleteSchedule={handleDeleteSchedule}
+            onRunSchedule={handleRunSchedule}
+            onSaveMemory={handleSaveMemory}
+            onRunDreaming={handleRunDreaming}
+            onHidePanel={handleHideRightPanel}
+          />
+        </Suspense>
+      )}
+
+      {missionEntry && (
+        <Suspense fallback={null}>
+          <MissionsDialog
+            entry={missionEntry}
+            missions={missions}
+            goals={goals}
+            watched={watched}
+            models={models}
+            available={availableClis}
+            threads={threads}
+            onUpdate={syncMission}
+            onClose={handleCloseMissions}
+            onThread={handleMissionThread}
+          />
+        </Suspense>
       )}
 
       {settingsOpen && (
-        <SettingsModal
-          config={config}
-          models={models}
-          runtime={runtime}
-          remote={remote}
-          onClose={() => setSettingsOpen(false)}
-          onUpdateConfig={(patch) => void updateConfig(patch)}
-          onRefreshModels={refreshModels}
-          onRotateToken={() =>
-            void daemonApi.rotateToken().then((res) => {
-              setConfig(res.config);
-              setRemote(res.remote);
-            })
-          }
-          onReconnect={() => setConnEpoch((n) => n + 1)}
-        />
+        <Suspense fallback={null}>
+          <SettingsModal
+            config={config}
+            models={models}
+            runtime={runtime}
+            remote={remote}
+            onClose={handleCloseSettings}
+            onUpdateConfig={updateConfig}
+            onRefreshModels={refreshModels}
+            onRotateToken={handleRotateToken}
+            onReconnect={handleReconnect}
+          />
+        </Suspense>
       )}
     </div>
   );

@@ -1,10 +1,10 @@
-import { useEffect, useState } from "react";
-import QRCode from "qrcode";
+import { memo, useEffect, useState } from "react";
 
 /**
  * Renders a crisp, scannable QR code as a safe inline SVG data URI.
+ * Dynamically imports `qrcode` so mobile & main initial bundles pay 0 bytes until needed.
  */
-export function QrCodeSvg({
+export const QrCodeSvg = memo(function QrCodeSvg({
   value,
   size = 176,
   alt = "Código QR",
@@ -17,15 +17,19 @@ export function QrCodeSvg({
 
   useEffect(() => {
     let active = true;
-    void QRCode.toString(value, {
-      type: "svg",
-      margin: 1,
-      width: size,
-      color: {
-        dark: "#18181b",
-        light: "#ffffff",
-      },
-    })
+    void import("qrcode")
+      .then((mod) => {
+        const QRCode = mod.default ?? mod;
+        return QRCode.toString(value, {
+          type: "svg",
+          margin: 1,
+          width: size,
+          color: {
+            dark: "#18181b",
+            light: "#ffffff",
+          },
+        });
+      })
       .then((svg) => {
         if (!active) return;
         setDataUri(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`);
@@ -65,6 +69,7 @@ export function QrCodeSvg({
       width={size}
       height={size}
       alt={alt}
+      decoding="async"
       style={{
         display: "block",
         borderRadius: 10,
@@ -73,4 +78,4 @@ export function QrCodeSvg({
       }}
     />
   );
-}
+});

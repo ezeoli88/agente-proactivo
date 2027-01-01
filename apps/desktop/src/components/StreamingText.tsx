@@ -5,9 +5,11 @@ interface StreamingTextProps {
   text: string;
 }
 
+const FRAME_PACE_MS = 32;
+
 /**
  * Smoothly paces incoming LLM text chunks via demand-driven requestAnimationFrame
- * and renders live Markdown with soft word-level fade-in and a breathing cursor.
+ * throttled to ~30 commits/sec so React & layout stay silky on desktop and mobile.
  */
 export const StreamingText = memo(function StreamingText({
   text,
@@ -32,38 +34,46 @@ export const StreamingText = memo(function StreamingText({
       return;
     }
 
+    if (typeof document !== "undefined" && document.hidden) {
+      displayedLenRef.current = text.length;
+      setDisplayedLen(text.length);
+      return;
+    }
+
     if (displayedLenRef.current >= text.length || rafIdRef.current !== null) {
       return;
     }
 
-    let lastTs = performance.now();
+    let lastCommitTs = performance.now() - FRAME_PACE_MS;
 
     const step = (ts: number) => {
-      const dt = Math.min(48, Math.max(8, ts - lastTs));
-      lastTs = ts;
-
       const target = targetRef.current;
       const cur = displayedLenRef.current;
       const remaining = target.length - cur;
 
       if (remaining <= 0) {
         rafIdRef.current = null;
-        if (cur !== target.length) {
-          displayedLenRef.current = target.length;
-          setDisplayedLen(target.length);
-        }
         return;
       }
 
+      const elapsed = ts - lastCommitTs;
+      if (elapsed < FRAME_PACE_MS) {
+        rafIdRef.current = requestAnimationFrame(step);
+        return;
+      }
+
+      const dt = Math.min(80, Math.max(16, elapsed));
+      lastCommitTs = ts;
+
       // Smooth adaptive speed: gentle cadence for small deltas, smooth catch-up on bursts
-      const baseChars = Math.max(1, Math.round((dt / 1000) * 95));
-      const adaptiveChars = Math.max(baseChars, Math.ceil(remaining * 0.18));
+      const baseChars = Math.max(2, Math.round((dt / 1000) * 110));
+      const adaptiveChars = Math.max(baseChars, Math.ceil(remaining * 0.24));
       let next = Math.min(target.length, cur + adaptiveChars);
 
       // Snap cleanly to the next whitespace boundary when close so whole words appear cleanly
       if (next < target.length && !/\s/.test(target[next - 1])) {
         const nextSpace = target.indexOf(" ", next);
-        if (nextSpace !== -1 && nextSpace - next <= 7) {
+        if (nextSpace !== -1 && nextSpace - next <= 8) {
           next = nextSpace + 1;
         }
       }
@@ -82,7 +92,15 @@ export const StreamingText = memo(function StreamingText({
   }, [text]);
 
   useEffect(() => {
+    const onVisibility = () => {
+      if (!document.hidden && displayedLenRef.current < targetRef.current.length) {
+        displayedLenRef.current = targetRef.current.length;
+        setDisplayedLen(targetRef.current.length);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
       if (rafIdRef.current !== null) {
         cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;

@@ -168,26 +168,28 @@ const escapedSdk = sdkDir.replace(/\\/g, "\\\\");
 writeFileSync(join(androidDir, "local.properties"), `sdk.dir=${escapedSdk}\n`, "utf8");
 
 const gradleBin = findGradleBinary();
-console.log(`[android] 3/4 Compilando APK con Gradle (${gradleBin})...`);
-runSync([gradleBin, "assembleDebug", "--no-daemon"], androidDir, {
+const isDebug = process.env.AGENTE_ANDROID_DEBUG === "1";
+const gradleTask = isDebug ? "assembleDebug" : "assembleRelease";
+console.log(`[android] 3/4 Compilando APK (${isDebug ? "debug" : "release optimizado R8"}) con Gradle (${gradleBin})...`);
+runSync([gradleBin, gradleTask, "--no-daemon"], androidDir, {
   ANDROID_HOME: sdkDir,
   ANDROID_SDK_ROOT: sdkDir,
 });
 
-const debugApk = join(
+const builtApk = join(
   androidDir,
   "app",
   "build",
   "outputs",
   "apk",
-  "debug",
-  "app-debug.apk",
+  isDebug ? "debug" : "release",
+  isDebug ? "app-debug.apk" : "app-release.apk",
 );
-if (!existsSync(debugApk)) {
-  throw new Error(`No se generó el APK esperado en ${debugApk}`);
+if (!existsSync(builtApk)) {
+  throw new Error(`No se generó el APK esperado en ${builtApk}`);
 }
 
 mkdirSync(outDir, { recursive: true });
-copyFileSync(debugApk, outApk);
+copyFileSync(builtApk, outApk);
 const sizeMb = (statSync(outApk).size / (1024 * 1024)).toFixed(2);
 console.log(`[android] 4/4 APK listo en ${outApk} (${sizeMb} MB)`);

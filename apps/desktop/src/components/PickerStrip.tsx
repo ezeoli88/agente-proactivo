@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   EFFORTS,
   effortLabel,
@@ -30,7 +30,7 @@ const SOURCE_LABELS: Record<"live" | "cache" | "fallback", string> = {
   fallback: "base",
 };
 
-export function PickerStrip({
+export const PickerStrip = memo(function PickerStrip({
   provider,
   model,
   effort,
@@ -304,7 +304,7 @@ export function PickerStrip({
       )}
     </div>
   );
-}
+});
 
 function Chevron() {
   return (

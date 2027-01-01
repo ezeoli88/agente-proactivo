@@ -1,8 +1,14 @@
-import type { WatchedTarget, WatchHealth } from "@agente-proactivo/shared";
+import type { WatchedTarget, WatchHealth, RuleDraft } from "@agente-proactivo/shared";
+import { createHash } from "node:crypto";
+import { cleanOutput } from "../runner/delivery";
 import type { Store } from "../db";
 import { runCommand } from "../runner/spawn";
 
 export interface PrSnapshot {
+  baseRefName?: string;
+  sameRepository?: boolean;
+  feedback?: ReviewNote[];
+  reviewUnavailable?: boolean;
   number: number;
   title: string;
   state: string;
@@ -16,14 +22,57 @@ export interface PrSnapshot {
   passingChecks: number;
 }
 
+type ReviewNote = { key: string; text: string; trusted: boolean; at: string };
+type ReviewInput = {
+  id?: string | number;
+  body?: string;
+  state?: string;
+  path?: string;
+  line?: number;
+  authorAssociation?: string;
+  author_association?: string;
+  author?: { login?: string };
+  user?: { login?: string };
+  createdAt?: string;
+  submittedAt?: string;
+  updated_at?: string;
+};
+
+export function reviewNotes(items: ReviewInput[]): ReviewNote[] {
+  return items
+    .flatMap((item) => {
+      const user = item.author?.login || item.user?.login || "";
+      const body = item.body?.trim();
+      if (
+        !body ||
+        /\[bot\]$/i.test(user) ||
+        ["DISMISSED", "PENDING", "APPROVED"].includes(item.state ?? "")
+      )
+        return [];
+      const location = item.path ? `${item.path}${item.line ? ":" + item.line : ""} · ` : "";
+      return [
+        {
+          key: createHash("sha256")
+            .update(JSON.stringify([item.id, user, location, body]))
+            .digest("hex")
+            .slice(0, 24),
+          text: cleanOutput(`${user} · ${location}${body}`).slice(0, 850),
+          trusted: ["OWNER", "MEMBER", "COLLABORATOR"].includes(
+            item.authorAssociation ?? item.author_association ?? "",
+          ),
+          at: item.submittedAt || item.createdAt || item.updated_at || "",
+        },
+      ];
+    })
+    .sort((a, b) => a.at.localeCompare(b.at))
+    .slice(-60);
+}
+
 export type PrChangeKind =
-  | "ci_failed"
-  | "changes_requested"
-  | "new_comments"
-  | "ready_to_merge"
-  | "new_commit";
+  "ci_failed" | "changes_requested" | "new_comments" | "ready_to_merge" | "new_commit";
 
 export interface DetectedPrChange {
+  feedback?: ReviewNote[];
   kind: PrChangeKind;
   target: WatchedTarget;
   snapshot: PrSnapshot;
@@ -45,8 +94,10 @@ export function detectPrChanges(
   if (next.state !== "OPEN") {
     return changes;
   }
+  if (prev && prev.number !== next.number) prev = null;
+  const notes = next.feedback?.filter((n) => !prev?.feedback?.some((old) => old.key === n.key));
 
-  const prevFailed = new Set(prev?.failedChecks ?? []);
+  const prevFailed = new Set(prev?.headSha === next.headSha ? prev.failedChecks : []);
   const newlyFailed = next.failedChecks.filter((c) => !prevFailed.has(c));
 
   if (newlyFailed.length > 0) {
@@ -59,21 +110,23 @@ export function detectPrChanges(
     });
   }
 
-  if (
-    next.reviewDecision === "CHANGES_REQUESTED" &&
-    prev?.reviewDecision !== "CHANGES_REQUESTED"
-  ) {
+  if (next.reviewDecision === "CHANGES_REQUESTED" && prev?.reviewDecision !== "CHANGES_REQUESTED") {
     changes.push({
       kind: "changes_requested",
+      feedback: prev?.feedback ? notes : next.feedback?.slice(-5),
       target,
       snapshot: next,
       summary: `Se solicitaron cambios en PR #${next.number} (${target.repo}).`,
       health: "warn",
     });
-  } else if (prev && next.commentCount > prev.commentCount) {
-    const delta = next.commentCount - prev.commentCount;
+  } else if (
+    prev &&
+    (prev.feedback && notes ? notes.length : next.commentCount > prev.commentCount)
+  ) {
+    const delta = notes?.length || next.commentCount - prev.commentCount;
     changes.push({
       kind: "new_comments",
+      feedback: prev.feedback ? notes : undefined,
       target,
       snapshot: next,
       summary: `${delta === 1 ? "Entró 1 comentario nuevo" : `Entraron ${delta} comentarios nuevos`} en PR #${next.number} (${target.repo}).`,
@@ -107,7 +160,13 @@ export function detectPrChanges(
     });
   }
 
-  if (prev && prev.headSha && next.headSha && prev.headSha !== next.headSha && newlyFailed.length === 0) {
+  if (
+    prev &&
+    prev.headSha &&
+    next.headSha &&
+    prev.headSha !== next.headSha &&
+    newlyFailed.length === 0
+  ) {
     changes.push({
       kind: "new_commit",
       target,
@@ -154,6 +213,7 @@ export class GitHubPoller {
     private readonly store: Store,
     private readonly onChange: (change: DetectedPrChange) => Promise<void> | void,
     private readonly onWatchedUpdated: () => void,
+    private readonly run: typeof runCommand = runCommand,
   ) {}
 
   start(): void {
@@ -190,7 +250,7 @@ export class GitHubPoller {
     if (this.scanning) {
       return { scanned: 0, changes: 0, skippedGhMissing: false };
     }
-    if (!Bun.which("gh")) {
+    if (this.run === runCommand && !Bun.which("gh")) {
       return { scanned: 0, changes: 0, skippedGhMissing: true };
     }
 
@@ -200,6 +260,11 @@ export class GitHubPoller {
 
     try {
       const targets = this.store.listWatched();
+      const rules = (
+        this.store.db.query("SELECT draft FROM automation_rules WHERE enabled=1").all() as {
+          draft: string;
+        }[]
+      ).map((row) => JSON.parse(row.draft) as RuleDraft);
       for (const target of targets) {
         scanned++;
         const prNumber = target.prNumber ?? (await this.findLatestOpenPr(target.repo));
@@ -212,24 +277,40 @@ export class GitHubPoller {
         }
 
         // Fast ETag check against GitHub REST endpoint (304 consumes zero rate limit)
+        const enabled = rules.filter(
+          (r) => r.trigger.startsWith("github.") && (!r.mission || r.mission.watchId === target.id),
+        );
+        const follow = enabled.some(
+          (r) =>
+            r.trigger === "github.review_feedback" ||
+            (r.trigger === "github.changes_requested" && r.mission),
+        );
+        // The PR ETag alone does not cover inline review comments or CI conclusions.
         const etagCheck = await this.checkEtag(target.repo, prNumber, target.etag);
-        if (etagCheck.notModified) {
+        if (
+          etagCheck.notModified &&
+          !follow &&
+          !enabled.some((r) => r.trigger === "github.ci_failed")
+        ) {
           this.store.updateWatchedState(target.id, {
             lastCheckedAt: new Date().toISOString(),
           });
           continue;
         }
 
-        const snapshot = await this.fetchPrSnapshot(target.repo, prNumber);
+        const snapshot = await this.fetchPrSnapshot(target.repo, prNumber, follow);
         if (!snapshot) continue;
 
         const prev = this.store.getWatchedSnapshot(target.id) as PrSnapshot | null;
+        if (snapshot.reviewUnavailable && prev?.number === snapshot.number) {
+          snapshot.feedback = prev.feedback;
+        }
         const changes = detectPrChanges(target, prev, snapshot);
         const health = deriveWatchHealth(snapshot);
 
         this.store.updateWatchedState(target.id, {
           status: health.status,
-          note: health.note,
+          note: health.note + (snapshot.reviewUnavailable ? " · Revisión de línea pendiente" : ""),
           lastSha: snapshot.headSha,
           etag: etagCheck.etag ?? target.etag,
           snapshot: snapshot as unknown as Record<string, unknown>,
@@ -260,7 +341,7 @@ export class GitHubPoller {
     if (prevEtag) {
       args.push("-H", `If-None-Match: ${prevEtag}`);
     }
-    const res = await runCommand("gh", args, { timeoutMs: 15_000 });
+    const res = await this.run("gh", args, { timeoutMs: 15_000 });
     const headerBlock = res.stdout.split(/\r?\n\r?\n/, 1)[0] ?? "";
     const is304 = /HTTP\/[\d.]+\s+304/i.test(headerBlock) || /304 Not Modified/i.test(res.stderr);
     const etagMatch = headerBlock.match(/^etag:\s*(.+)$/im);
@@ -271,7 +352,7 @@ export class GitHubPoller {
   }
 
   private async findLatestOpenPr(repo: string): Promise<number | null> {
-    const res = await runCommand(
+    const res = await this.run(
       "gh",
       ["pr", "list", "--repo", repo, "--state", "open", "--limit", "1", "--json", "number"],
       { timeoutMs: 15_000 },
@@ -288,8 +369,9 @@ export class GitHubPoller {
   private async fetchPrSnapshot(
     repo: string,
     prNumber: number,
+    follow: boolean,
   ): Promise<PrSnapshot | null> {
-    const res = await runCommand(
+    const res = await this.run(
       "gh",
       [
         "pr",
@@ -298,7 +380,7 @@ export class GitHubPoller {
         "--repo",
         repo,
         "--json",
-        "number,title,state,headRefName,headRefOid,mergeable,reviewDecision,comments,reviews,statusCheckRollup",
+        "number,title,state,headRefName,baseRefName,headRefOid,isCrossRepository,mergeable,reviewDecision,comments,reviews,statusCheckRollup",
       ],
       { timeoutMs: 20_000 },
     );
@@ -313,8 +395,10 @@ export class GitHubPoller {
         headRefOid: string;
         mergeable: string;
         reviewDecision: string;
-        comments?: unknown[];
-        reviews?: unknown[];
+        comments?: ReviewInput[];
+        reviews?: ReviewInput[];
+        baseRefName: string;
+        isCrossRepository: boolean;
         statusCheckRollup?: Array<{
           name?: string;
           context?: string;
@@ -337,8 +421,35 @@ export class GitHubPoller {
         }
       }
 
+      let feedback: ReviewNote[] | undefined;
+      let reviewUnavailable = false;
+      if (follow && data.state === "OPEN") {
+        try {
+          const inline = await this.run(
+            "gh",
+            [
+              "api",
+              `repos/${repo}/pulls/${prNumber}/comments?sort=updated&direction=desc&per_page=50`,
+              "--jq",
+              "[.[] | {id,body,path,line,user:{login:.user.login},author_association,updated_at}]",
+            ],
+            { timeoutMs: 15000, maxOutputBytes: 500000 },
+          );
+          if (inline.exitCode !== 0 || inline.timedOut)
+            throw new Error("Comentarios no disponibles");
+          const rows = JSON.parse(inline.stdout) as ReviewInput[];
+          feedback = reviewNotes([...(data.comments ?? []), ...(data.reviews ?? []), ...rows]);
+        } catch {
+          // A temporary comments outage must not hide new CI failures.
+          reviewUnavailable = true;
+        }
+      }
       return {
         number: data.number,
+        baseRefName: data.baseRefName,
+        sameRepository: data.isCrossRepository === false,
+        reviewUnavailable,
+        feedback,
         title: data.title,
         state: data.state,
         headRefName: data.headRefName,

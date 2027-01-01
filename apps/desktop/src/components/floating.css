@@ -1,0 +1,166 @@
+html.floating,
+.floating body,
+.floating #root {
+  background: transparent;
+  overflow: hidden;
+}
+.sphere-widget {
+  position: relative;
+  height: 100%;
+  user-select: none;
+  padding: 7px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: flex-end;
+}
+.sphere-body {
+  position: absolute;
+  bottom: 0;
+  right: 0;
+  height: 90px;
+  width: 112px;
+  display: grid;
+  justify-items: center;
+  align-content: end;
+  border-radius: 50%;
+}
+.sphere-body .bot-canvas-btn {
+  filter: drop-shadow(0 3px 6px #1113);
+}
+.is-over .sphere-body {
+  background: rgb(75 184 151 / 0.3);
+}
+.sphere-grip {
+  width: 50px;
+  height: 14px;
+  cursor: grab;
+  display: grid;
+  place-items: center;
+  border: 0;
+  background: none;
+}
+.sphere-grip::after {
+  content: "";
+  width: 29px;
+  height: 4px;
+  border: 1px solid #fff8;
+  border-radius: 5px;
+  background: #3339;
+  box-shadow: 0 1px 4px #0003;
+}
+.sphere-grip:hover::after {
+  background: #333;
+}
+.sphere-panel {
+  position: absolute;
+  inset: 8px 8px auto;
+  max-height: calc(100% - 98px);
+  overflow: auto;
+  background: var(--bg-glass-strong);
+  box-shadow: var(--shadow-pill);
+  border: 1px solid var(--hairline-strong);
+  border-radius: 19px;
+  padding: 13px;
+  display: grid;
+  gap: 10px;
+  font-size: 12px;
+  animation: sphere-in 130ms ease-out;
+  transform-origin: bottom right;
+}
+@keyframes sphere-in {
+  from {
+    opacity: 0.3;
+    transform: translateY(6px) scale(0.98);
+  }
+}
+.sphere-panel header,
+.sphere-panel form,
+.sphere-files > div {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.sphere-panel header strong,
+.sphere-files span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+.sphere-panel header span,
+.sphere-notice {
+  color: var(--ink-2);
+  font-size: 11px;
+}
+.sphere-notice {
+  overflow-wrap: anywhere;
+}
+.sphere-panel button:not(.btn-primary) {
+  background: transparent;
+  border: 0;
+  padding: 5px;
+  color: var(--ink-2);
+  cursor: pointer;
+  border-radius: 8px;
+  font: inherit;
+}
+.sphere-panel header button:last-child {
+  font-size: 18px;
+  line-height: 1;
+}
+.sphere-actions {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+}
+.sphere-panel .sphere-actions button:not(.btn-primary) {
+  background: var(--bg-soft);
+  font-weight: 500;
+  height: 32px;
+  color: var(--ink-1);
+}
+.sphere-panel button:hover:not(:disabled) {
+  background: var(--bg-active);
+}
+.sphere-panel .sphere-actions button:hover:not(:disabled) {
+  background: var(--bg-active);
+}
+.sphere-panel button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.sphere-panel textarea,
+.sphere-files select {
+  background: transparent;
+  resize: none;
+  border: none;
+  font: inherit;
+  min-width: 0;
+  flex: 1;
+  color: var(--ink-1);
+}
+.sphere-files select {
+  background: var(--bg-soft);
+  border-radius: 6px;
+  width: 100%;
+  padding: 4px;
+}
+.sphere-panel form {
+  border: 1px solid var(--hairline-strong);
+  border-radius: 12px;
+  padding: 7px;
+}
+.sphere-panel .btn-primary {
+  padding: 8px 10px;
+}
+.sphere-panel .btn-primary:hover:not(:disabled) {
+  background: var(--btn-primary-bg);
+}
+.sphere-panel {
+  top: auto;
+  bottom: 92px;
+}
+.sphere-panel > * {
+  min-width: 0;
+}

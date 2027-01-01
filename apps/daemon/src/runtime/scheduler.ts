@@ -58,6 +58,22 @@ function matchCronField(
   return false;
 }
 
+function buildCronFieldLookup(
+  field: string,
+  min: number,
+  max: number,
+): { allowed: Uint8Array; any: boolean } {
+  const allowed = new Uint8Array(max + 1);
+  let any = false;
+  for (let v = min; v <= max; v++) {
+    if (matchCronField(field, v, min, max)) {
+      allowed[v] = 1;
+      any = true;
+    }
+  }
+  return { allowed, any };
+}
+
 /**
  * Computes the next ISO execution timestamp for a standard 5-field cron expression
  * (`minute hour day-of-month month day-of-week`) in local time.
@@ -70,29 +86,60 @@ export function computeNextCronRun(
   if (fields.length !== 5) return null;
   const [minF, hourF, domF, monF, dowF] = fields;
 
+  const mins = buildCronFieldLookup(minF, 0, 59);
+  const hours = buildCronFieldLookup(hourF, 0, 23);
+  const doms = buildCronFieldLookup(domF, 1, 31);
+  const mons = buildCronFieldLookup(monF, 1, 12);
+  const dows = buildCronFieldLookup(dowF, 0, 6);
+  if (!mins.any || !hours.any || !doms.any || !mons.any || !dows.any) {
+    return null;
+  }
+
   const cursor = new Date(fromDate.getTime());
   cursor.setSeconds(0, 0);
   cursor.setMinutes(cursor.getMinutes() + 1);
 
-  // Search up to 366 days ahead (527,040 minutes)
-  const limit = 366 * 24 * 60;
-  for (let i = 0; i < limit; i++) {
-    const min = cursor.getMinutes();
-    const hour = cursor.getHours();
-    const dom = cursor.getDate();
+  const endLimitMs = cursor.getTime() + 366 * 24 * 60 * 60_000;
+  while (cursor.getTime() < endLimitMs) {
     const mon = cursor.getMonth() + 1;
-    const dow = cursor.getDay();
-
-    if (
-      matchCronField(monF, mon, 1, 12) &&
-      matchCronField(domF, dom, 1, 31) &&
-      matchCronField(dowF, dow, 0, 6) &&
-      matchCronField(hourF, hour, 0, 23) &&
-      matchCronField(minF, min, 0, 59)
-    ) {
-      return cursor.toISOString();
+    if (!mons.allowed[mon]) {
+      cursor.setMonth(cursor.getMonth() + 1, 1);
+      cursor.setHours(0, 0, 0, 0);
+      continue;
     }
-    cursor.setMinutes(cursor.getMinutes() + 1);
+
+    const dom = cursor.getDate();
+    const dow = cursor.getDay();
+    if (!doms.allowed[dom] || !dows.allowed[dow]) {
+      cursor.setDate(cursor.getDate() + 1);
+      cursor.setHours(0, 0, 0, 0);
+      continue;
+    }
+
+    const hour = cursor.getHours();
+    if (!hours.allowed[hour]) {
+      cursor.setHours(hour + 1, 0, 0, 0);
+      continue;
+    }
+
+    const min = cursor.getMinutes();
+    if (!mins.allowed[min]) {
+      let nextMin = -1;
+      for (let m = min + 1; m <= 59; m++) {
+        if (mins.allowed[m]) {
+          nextMin = m;
+          break;
+        }
+      }
+      if (nextMin !== -1) {
+        cursor.setMinutes(nextMin, 0, 0);
+      } else {
+        cursor.setHours(hour + 1, 0, 0, 0);
+      }
+      continue;
+    }
+
+    return cursor.toISOString();
   }
   return null;
 }
@@ -139,6 +186,7 @@ export class AgentScheduler {
       onScheduleDue: (schedule: AgentSchedule) => Promise<void>;
       onGoalDue: (goal: AgentGoal) => Promise<void>;
       onTaskDue?: (task: PersonalTask) => Promise<void>;
+      onProactivityTick?: (now: Date) => void;
       onSchedulesUpdated: () => void;
       onGoalsUpdated: () => void;
     },
@@ -209,6 +257,7 @@ export class AgentScheduler {
 
     try {
       const nowIso = now.toISOString();
+      this.callbacks.onProactivityTick?.(now);
 
       // Zero-cost reminders for Inbox tasks whose dueAt has arrived
       if (this.callbacks.onTaskDue) {

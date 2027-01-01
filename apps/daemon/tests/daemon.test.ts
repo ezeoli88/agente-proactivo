@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { isTailscaleIpv4 } from "../src/config";
 import {
   buildGmailTriagePrompt,
+  parseMailEvidence,
   checkCliEnvelopeErrors,
   detectCalendarAlerts,
   detectGmailAlerts,
@@ -20,10 +21,13 @@ import {
   parseAgyPluginListOutput,
 } from "../src/connectors/mcp-client";
 import { Store } from "../src/db";
+import { Proactivity } from "../src/runtime/proactivity";
+import { inQuietHours } from "../src/runtime/attention";
 import { EventHub } from "../src/events";
 import { GitHubIdentityService } from "../src/github/identity";
 import {
   detectPrChanges,
+  reviewNotes,
   GitHubPoller,
   type PrSnapshot,
 } from "../src/github/poller";
@@ -121,6 +125,7 @@ function makeTestEnv() {
     () => {},
   );
   const scheduler = new AgentScheduler(store, {
+    onProactivityTick: (now) => orchestrator.proactivity.tick(now),
     onScheduleDue: (sch) => orchestrator.handleScheduleExecution(sch),
     onGoalDue: (goal) => orchestrator.handleGoalReview(goal, "goal"),
     onTaskDue: (task) => orchestrator.handleDueTask(task),
@@ -167,6 +172,197 @@ function makeTestEnv() {
     cleanup,
   };
 }
+
+describe("preferencias del usuario por HTTP", () => {
+  test("control de origen, revisiones y valores cerrados", async () => {
+    const { app, store, cleanup } = makeTestEnv();
+    try {
+      const bad = "https://ejemplo.invalid";
+      const post = (body: unknown, origin = "https://appassets.androidplatform.net") =>
+        app.request("/api/preferences", {
+          method: "POST",
+          headers: { origin, "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+      const start = { action: "learning", enabled: true, revision: "0" };
+      expect((await app.request("/api/preferences", { headers: { origin: bad } })).status).toBe(
+        403,
+      );
+      expect(
+        await (await app.request("/api/snapshot", { headers: { origin: bad } })).json(),
+      ).not.toHaveProperty("preferences");
+      expect((await post(start, bad)).status).toBe(403);
+      expect((await post(start)).status).toBe(200);
+      expect((await post(start)).status).toBe(400);
+      const prev = store.preferences.snapshot();
+      for (const [key, value] of [
+        ["length", "<app_action>"],
+        ["priority.dev", "urgent"],
+        ["priority.otracosa", "high"],
+        ["duration.salud", "481"],
+        ["duration.hogar", "-1"],
+        ["tone", "constructor"],
+        ["__proto__", "dev"],
+        ["language", "toString"],
+        ["emoji", false],
+        ["priority.personal.extra", "high"],
+      ]) {
+        expect((await post({ action: "set", key, value, revision: prev.revision })).status).toBe(
+          400,
+        );
+      }
+      expect(store.preferences.snapshot()).toEqual(prev);
+      expect(await (await app.request("/api/preferences")).json()).toEqual(prev);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("mensajes del usuario y ediciones de prioridad actualizan las sesiones sin aprender de los valores automáticos", async () => {
+    const { app, store, events, cleanup } = makeTestEnv();
+    const changes: string[] = [];
+    const off = events.subscribe((e) => {
+      if (e.type === "preferences.updated") changes.push(e.data.revision);
+    });
+    const send = (url: string, data: unknown, method = "POST", origin = "tauri://localhost") =>
+      app.request("/api/" + url, {
+        method,
+        headers: { "Content-Type": "application/json", origin },
+        body: JSON.stringify(data),
+      });
+    try {
+      await send("preferences", { action: "learning", enabled: true, revision: "0" });
+      expect(
+        (await send("orchestrator/messages?wait=1", { text: "Prefiero respuestas cortas" })).status,
+      ).toBe(201);
+      expect(store.preferences.promptContext()).toContain("Respuestas breves");
+      const id = (
+        (await (await send("tasks", { title: "Local", domain: "dev" })).json()) as { id: string }
+      ).id;
+      await send(
+        "tasks",
+        { title: "Externo", priority: "high", domain: "dev" },
+        "POST",
+        "https://ejemplo.invalid",
+      );
+      expect(store.preferences.snapshot().items).toHaveLength(1);
+      await send("tasks/" + id, { priority: "high" }, "PATCH");
+      await send("tasks/" + id, { priority: "high" }, "PATCH");
+      expect(store.preferences.snapshot().items[1]).toMatchObject({
+        key: "priority.dev",
+        count: 1,
+      });
+      await send("tasks", { title: "Segundo", priority: "high", domain: "dev" });
+      await send("tasks", { title: "Tercero", priority: "high", domain: "dev" });
+      const { revision } = store.preferences.snapshot();
+      const res = await send("preferences", { action: "confirm", key: "priority.dev", revision });
+      expect(res.status).toBe(200);
+      expect(await (await send("tasks", { title: "Nuevo", domain: "dev" })).json()).toMatchObject({
+        priority: "high",
+      });
+      expect(
+        await (await send("tasks", { title: "Excepción", domain: "dev", priority: "low" })).json(),
+      ).toMatchObject({ priority: "low" });
+      expect(changes).toHaveLength(6);
+      expect(changes.at(-1)).toBe(store.preferences.snapshot().revision);
+      store.updateConfig({ paused: true });
+      await send("tasks", { title: "En pausa", domain: "finanzas", priority: "high" });
+      expect(changes).toHaveLength(6);
+    } finally {
+      off();
+      cleanup();
+    }
+  });
+});
+
+describe("automatizaciones propuestas y entregas", () => {
+  test("una sugerencia semanal no crea tareas hasta activar el horario y se ejecuta una sola vez", async () => {
+    const {store,orchestrator,app,cleanup}=makeTestEnv();
+    try {
+      for (const days of [7,14,21]) {
+        const t=store.createTask({title:"Revisar entregas",source:"user"});
+        const when=new Date();
+        when.setDate(when.getDate()-days);
+        store.db.query("UPDATE personal_tasks SET created_at=? WHERE id=?").run(when.toISOString(),t.id);
+      }
+      const scan=await app.request("/api/proactivity/opportunities/scan",{method:"POST"});
+      const items=await scan.json() as {id:string}[];
+      const res=await app.request("/api/proactivity/opportunities/"+items[0].id,{
+        method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"draft"}),
+      });
+      const {draftId}=await res.json() as {draftId:string};
+      expect(store.getSchedule(draftId)?.enabled).toBe(false);
+      expect(store.listTasks()).toHaveLength(3);
+      const active=store.updateSchedule(draftId,{enabled:true})!;
+      await orchestrator.handleScheduleExecution(active);
+      await orchestrator.handleScheduleExecution(active);
+      expect(store.listTasks()).toHaveLength(4);
+      expect(store.listThreads()).toHaveLength(0);
+    } finally {cleanup();}
+  });
+
+  test("no admite solicitar la entrega desde un sitio externo", async () => {
+    const {app,cleanup}=makeTestEnv();
+    try {
+      const res=await app.request("/api/missions/test/delivery",{method:"POST",headers:{
+        "Content-Type":"application/json",Origin:"https://example.org",
+      },body:JSON.stringify({action:"verify"})});
+      expect(res.status).toBe(403);
+    } finally {cleanup();}
+  });
+});
+
+describe("misiones por HTTP y cola de hilos", () => {
+  test("el chat crea un borrador sin disparar hilos", async () => {
+    const { orchestrator, store, cleanup } = makeTestEnv();
+    try {
+      await orchestrator.handleOrchestratorMessage("Creá una misión para comparar resultados");
+      expect(orchestrator.missions.list()[0]?.status).toBe("draft");
+      expect(orchestrator.missions.promptContext()).toContain("comparar resultados");
+      expect(store.listThreads()).toHaveLength(0);
+    } finally { cleanup(); }
+  });
+
+  test("una misión de prueba atraviesa ejecución, revisión y validación", async () => {
+    const { app, store, orchestrator, cleanup } = makeTestEnv();
+    try {
+      const post = (path: string, body: object) => app.request("/api/missions" + path, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      });
+      const step = { title: "Analizar", criteria: "Incluir evidencia" };
+      const res = await post("", { ...step, objective: "Probar", stages: [step] });
+      expect(res.status).toBe(201);
+      const { id } = await res.json() as { id: string };
+      expect((await post("/" + id, { action: "start" })).ok).toBe(true);
+      const engine = orchestrator.missions;
+      for (let i=0; i<60 && engine.get(id).status === "running"; i++) await Bun.sleep(50);
+      const result = engine.get(id);
+      expect(result.status).toBe("done");
+      expect(result.simulated).toBe(true);
+      expect(result.runs.map(r => store.getThread(r.threadId)?.status)).toEqual(["done", "done", "done"]);
+      expect((await post("/" + id, { action: "start" })).status).toBe(400);
+    } finally { cleanup(); }
+  });
+
+  test("el interruptor global detiene la misión activa y la que espera cupo", async () => {
+    const { store, orchestrator, cleanup } = makeTestEnv();
+    try {
+      store.updateConfig({ maxConcurrentThreads: 1 });
+      const engine = orchestrator.missions;
+      const step = { title: "Etapa", criteria: "Evidencia" };
+      for (let i=0; i<2; i++) {
+        const m = engine.create({ ...step, objective: "Prueba", stages: [step] });
+        engine.control(m.id, "start");
+      }
+      orchestrator.activateKillSwitch();
+      await Bun.sleep(370);
+      for (const m of engine.list()) {
+        expect(m.status).toBe("paused");
+        expect(store.getThread(m.runs[0].threadId)?.status).toBe("cancelled");
+      }
+    } finally { cleanup(); }
+  });
+});
 
 describe("config & security helpers", () => {
   test("detects Tailscale CGNAT IPv4 range 100.64.0.0/10", () => {
@@ -953,8 +1149,14 @@ describe("HTTP API & Orchestrator workflow", () => {
       orchestrator.getRuntimeState().queuedOrchestratorMessages.map((m) => m.text),
     ).toEqual(["ok"]);
 
-    // Wait for both remaining turns to finish
-    await Bun.sleep(250);
+    // Demo streaming includes several timers. Wait for both turns, even on a busy host.
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline) {
+      const state = orchestrator.getRuntimeState();
+      if (!state.orchestratorBusy && !state.orchestratorQueueLength) break;
+      await Bun.sleep(10);
+    }
+    expect(orchestrator.getRuntimeState().orchestratorBusy).toBe(false);
 
     // Messages must appear in strict alternating order [user1, bot1, user2, bot2] — never interleaved!
     const msgs = store.listOrchestratorMessages();
@@ -1886,6 +2088,614 @@ describe("Personal Inbox, Life Domains, Personal Memory, Briefing & Approvals", 
       });
       expect(patchRes.status).toBe(200);
       expect(store.getConnector("gmail")?.syncIntervalMs).toBe(900_000);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("Plan diario y rendimiento", () => {
+  test("las preferencias sobreviven al siguiente pedido y la API rechaza datos inválidos", async () => {
+    const { app, store, cleanup } = makeTestEnv();
+    try {
+      store.createTask({ title: "Revisar pedidos", priority: "high" });
+      const send = (path: string, payload: unknown, origin = "http://tauri.localhost") =>
+        app.request(path, {
+          method: "POST",
+          headers: { "content-type": "application/json", origin },
+          body: JSON.stringify(payload),
+        });
+      const day = "/api/planning/day?offset=1";
+      const plan = (await (await app.request(day)).json()) as {
+        date: string;
+        settings: Record<string, unknown>;
+      };
+      expect(
+        (await send(day, { day: plan.date, settings: { ...plan.settings, taskMinutes: 65 } }))
+          .status,
+      ).toBe(200);
+      expect(await (await app.request(day)).json()).toMatchObject({
+        settings: { taskMinutes: 65 },
+      });
+      expect(
+        (await send(day, { day: plan.date, settings: { ...plan.settings, start: "25:30" } }))
+          .status,
+      ).toBe(400);
+      expect((await app.request("/api/performance?days=31")).status).toBe(400);
+      const prefs = { adaptive: true, savedMinutesPerMission: 20 };
+      expect((await send("/api/performance", prefs, "https://example.org")).status).toBe(403);
+      expect((await send("/api/performance", prefs)).status).toBe(200);
+      expect(await (await app.request("/api/performance?days=1")).json()).toMatchObject({
+        settings: prefs,
+        days: 1,
+      });
+      expect((await send("/api/missions/sequence", { repositories: [] })).status).toBe(400);
+      expect((await send("/api/missions/sequence", {}, "https://example.org")).status).toBe(403);
+    } finally {
+      cleanup();
+    }
+  });
+});
+describe("Proactividad", () => {
+  const rule = {
+    name: "Revisar factura",
+    trigger: "gmail.received",
+    contains: "factura",
+    action: "task",
+    template: "Pagar {titulo}",
+    cooldownMinutes: 15,
+    delayHours: 2,
+  } as const;
+  const now = new Date("2026-12-20T18:00:00Z");
+  const plus = (minutes: number) => new Date(now.getTime() + minutes * 60_000);
+  const post = (body: unknown) => ({
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+  test("una misión nacida en Gmail conserva el evento, respeta el filtro y solo admite remitentes exactos para iniciar", async () => {
+    const { app, orchestrator, cleanup } = makeTestEnv();
+    try {
+      const spec = {
+        ...rule,
+        action: "mission",
+        enabled: true,
+        mission: { autoStart: false, criteria: "Describir la factura" },
+      };
+      const invalid = { ...spec, mission: { ...spec.mission, autoStart: true } };
+      expect((await app.request("/api/proactivity/rules", post(invalid))).status).toBe(400);
+      expect(
+        (
+          await app.request("/api/proactivity/rules", {
+            ...post(spec),
+            headers: { "Content-Type": "application/json", Origin: "https://otro.example" },
+          })
+        ).status,
+      ).toBe(403);
+      expect((await app.request("/api/proactivity/rules", post(spec))).status).toBe(200);
+      const event = {
+        trigger: "gmail.received" as const,
+        key: "email-1",
+        title: "Factura",
+        detail: "Resumen mensual",
+      };
+      const engine = orchestrator.proactivity;
+      engine.dispatch({ ...event, title: "Calendario" });
+      expect(orchestrator.missions.list()).toHaveLength(0);
+      engine.dispatch(event);
+      engine.dispatch(event);
+      const ms = orchestrator.missions.list();
+      expect(ms).toHaveLength(1);
+      expect(ms[0]).toMatchObject({ status: "draft", watchId: null, title: "Pagar Factura" });
+      expect(ms[0].origin?.context).toContain("Resumen mensual");
+      expect(() => orchestrator.missions.control(ms[0].id, "start", { watchId: "otra" })).toThrow();
+      expect((await app.request(`/api/missions/${ms[0].id}/solutions`)).status).toBe(200);
+    } finally {
+      cleanup();
+    }
+  });
+  test("vigila comentarios y CI con ETag estable sin duplicar trabajo aunque la lectura de líneas falle", async () => {
+    const { store, orchestrator, cleanup } = makeTestEnv();
+    try {
+      const watch = store.addWatched({
+        repo: "tienda/pr",
+        localPath: "clon-de-demostracion",
+        prNumber: 9,
+      });
+      orchestrator.proactivity.saveRule(
+        {
+          ...rule,
+          trigger: "github.review_feedback",
+          exactMatch: "repo",
+          contains: watch.repo,
+          action: "mission",
+          mission: { watchId: watch.id, criteria: "Revisar", autoStart: false },
+        },
+        true,
+      );
+      let check = "SUCCESS",
+        fail = false,
+        content = "Informe";
+      const events: string[] = [];
+      const poller = new GitHubPoller(
+        store,
+        (change) => {
+          events.push(change.kind);
+        },
+        () => {},
+        async (bin, args) => {
+          expect(bin).toBe("gh");
+          const response = (stdout: string, exitCode = 0) => ({
+            exitCode,
+            stdout,
+            stderr: "",
+            timedOut: false,
+            durationMs: 1,
+          });
+          if (args.includes("-i")) return response("HTTP/2 304 Not Modified\nETag: stable\n\n");
+          if (args[0] === "pr")
+            return response(
+              JSON.stringify({
+                number: 9,
+                state: "OPEN",
+                headRefOid: "a".repeat(40),
+                headRefName: "feat/cart",
+                baseRefName: "main",
+                isCrossRepository: false,
+                statusCheckRollup: [{ name: "test", conclusion: check }],
+              }),
+            );
+          return response(
+            JSON.stringify([
+              { id: 45, body: content, author_association: "MEMBER", path: "app.ts", line: 3 },
+            ]),
+            fail ? 1 : 0,
+          );
+        },
+      );
+      await poller.scanAll();
+      expect(events).toEqual([]);
+      check = "FAILURE";
+      fail = true;
+      content = "Corregí el redondeo";
+      await poller.scanAll();
+      fail = false;
+      await poller.scanAll();
+      await poller.scanAll();
+      expect(events).toEqual(["ci_failed", "new_comments"]);
+    } finally {
+      cleanup();
+    }
+  });
+  test("detecta comentarios de línea editados, separa PR y exige revisión humana para remitentes externos", async () => {
+    const { store, orchestrator, cleanup } = makeTestEnv();
+    try {
+      const watch = store.addWatched({
+        repo: "ejemplo/tienda",
+        localPath: "clon-de-demostracion",
+        prNumber: 17,
+      });
+      const item = {
+        id: 10,
+        body: "Corregir el cálculo",
+        author_association: "NONE",
+        user: { login: "lector" },
+        path: "pago.ts",
+        line: 40,
+      };
+      const snapshot: PrSnapshot = {
+        number: 17,
+        title: "Pago",
+        state: "OPEN",
+        headRefName: "feat/pago",
+        headSha: "a".repeat(40),
+        baseRefName: "main",
+        sameRepository: true,
+        reviewDecision: "",
+        mergeable: "",
+        commentCount: 1,
+        failedChecks: [],
+        totalChecks: 1,
+        passingChecks: 1,
+        feedback: reviewNotes([item]),
+      };
+      const prev = { ...snapshot, feedback: reviewNotes([{ ...item, body: "Primero" }]) };
+      expect(detectPrChanges(watch, snapshot, snapshot)).toEqual([]);
+      expect(detectPrChanges(watch, { ...prev, number: 16 }, snapshot)).toEqual([]);
+      const changes = detectPrChanges(watch, prev, snapshot);
+      expect(changes[0].feedback?.[0].text).toContain("pago.ts:40");
+      expect(reviewNotes([{ ...item, user: { login: "test[bot]" } }])).toHaveLength(0);
+      expect(reviewNotes([{ ...item, author_association: "MEMBER" }])[0].trusted).toBe(true);
+      const engine = orchestrator.proactivity;
+      const r = {
+        ...rule,
+        action: "mission" as const,
+        trigger: "github.review_feedback" as const,
+        exactMatch: "repo" as const,
+        contains: watch.repo,
+        template: "Revisar {titulo}",
+        mission: { criteria: "Corregir pago", autoStart: true, watchId: watch.id, repairLimit: 1 },
+      };
+      expect(() =>
+        engine.saveRule({ ...r, mission: { ...r.mission, repairLimit: 10 } }, true),
+      ).toThrow();
+      expect(() => engine.saveRule({ ...r, contains: "otro/repo" }, true)).toThrow();
+      engine.saveRule(r, true);
+      await orchestrator.handleGitHubChange(changes[0]);
+      const ms = orchestrator.missions.list();
+      expect(ms).toHaveLength(1);
+      expect(ms[0].origin?.pr).toMatchObject({ number: 17, sha: snapshot.headSha });
+      expect(ms[0].origin?.context).toContain("pago.ts:40");
+      expect(ms[0].status).toBe("draft");
+      expect(ms[0].reason).toContain("origen");
+      expect(store.listThreads()).toHaveLength(0);
+    } finally {
+      cleanup();
+    }
+  });
+  test("simula sin escribir, permite editar, pausar y eliminar y rechaza acciones externas o recursivas", async () => {
+    const { app, store, orchestrator, cleanup } = makeTestEnv();
+    try {
+      const engine = orchestrator.proactivity;
+      const preview = await app.request(
+        "/api/proactivity/rules/simulate",
+        post({ rule, title: "FACTÚRA 3" }),
+      );
+      expect(await preview.json()).toEqual({
+        matches: true,
+        action: "task",
+        text: "Pagar FACTÚRA 3",
+      });
+      expect(engine.snapshot().runs).toHaveLength(0);
+      expect(store.listTasks()).toHaveLength(0);
+      for (const invalid of [
+        { action: "gmail_send" },
+        { trigger: "commitment.due" },
+        { trigger: "__proto__" },
+        { delayHours: -3 },
+      ]) {
+        expect(
+          (await app.request("/api/proactivity/rules", post({ ...rule, ...invalid }))).status,
+        ).toBe(400);
+      }
+      const { id } = (await (await app.request("/api/proactivity/rules", post(rule))).json()) as {
+        id: string;
+      };
+      const ev = { trigger: rule.trigger, key: "mail1", title: "Factura luz", detail: "detalle" };
+      engine.dispatch(ev, now);
+      expect(store.listTasks()).toHaveLength(0);
+      await app.request("/api/proactivity/rules", post({ ...rule, id, enabled: true }));
+      engine.dispatch({ ...ev, title: "Informe" }, now);
+      engine.dispatch(ev, now);
+      engine.dispatch(ev, plus(18));
+      engine.dispatch({ ...ev, key: "mail2" }, plus(10));
+      engine.dispatch({ ...ev, key: "mail3" }, plus(16));
+      expect(store.listTasks().map((t) => t.title)).toEqual([
+        "Pagar Factura luz",
+        "Pagar Factura luz",
+      ]);
+      expect(store.listTasks()[0].dueAt).toBe(plus(120).toISOString());
+      expect(engine.snapshot().runs.map((r) => r.status)).toEqual(["ok", "skipped", "ok"]);
+      await app.request(`/api/proactivity/rules/${id}`, { method: "DELETE" });
+      expect(engine.snapshot().rules).toHaveLength(0);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("el chat genera un borrador desactivado, propone compromisos y respeta el rechazo", async () => {
+    const { orchestrator, cleanup, app, store } = makeTestEnv();
+    try {
+      const engine = orchestrator.proactivity;
+      await orchestrator.handleOrchestratorMessage("Cuando llegue una factura, agregala al Inbox");
+      expect(engine.snapshot().rules[0]).toMatchObject({
+        enabled: false,
+        trigger: "gmail.received",
+      });
+      const text = "Me comprometo a enviar el informe mañana";
+      await orchestrator.handleOrchestratorMessage(text);
+      engine.commitments.observeChat(text);
+      engine.commitments.observeChat("¿Me comprometo a comprarlo?");
+      const list = engine.commitments.list();
+      expect(list).toHaveLength(1);
+      expect(list[0].status).toBe("suggested");
+      expect(store.listTasks()).toHaveLength(0);
+      await app.request(
+        `/api/proactivity/commitments/${list[0].id}`,
+        post({ operation: "dismiss" }),
+      );
+      engine.commitments.observeChat(text);
+      expect(engine.commitments.list()).toHaveLength(0);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("Gmail procesa una vez los eventos y cierra respuestas solo con evidencia posterior del mismo hilo", async () => {
+    const { store, orchestrator, connectors, cleanup } = makeTestEnv();
+    try {
+      const engine = orchestrator.proactivity;
+      engine.saveRule({ ...rule, contains: "turno" }, true);
+      await connectors.syncConnector("gmail");
+      await connectors.syncConnector("gmail");
+      expect(store.listTasks()).toHaveLength(1);
+      expect(engine.commitments.list()).toHaveLength(1);
+      const card = store
+        .listOrchestratorMessages()
+        .find((m) => m.decisionCard?.payload?.sourceRef === "gmail:demo_mail_2")!;
+      await orchestrator.handleDecision(card.id);
+      const tracked = engine.commitments.list()[0];
+      expect(tracked.status).toBe("open");
+      expect(store.listTasks()).toHaveLength(2);
+      expect(engine.commitments.trackedThreads()).toEqual(["demo_thr_2"]);
+      const fact = {
+        id: "m3",
+        date: new Date(Date.now() + 60000).toISOString(),
+        direction: "sent" as const,
+        threadId: "demo_thr_2",
+      };
+      engine.commitments.observeMail(
+        [],
+        [
+          { ...fact, direction: "received" },
+          { ...fact, threadId: "other" },
+          { ...fact, id: "demo_mail_2" },
+          { ...fact, date: "2000-01-01T00:00:00Z" },
+        ],
+        false,
+      );
+      expect(store.getTask(tracked.taskId!)?.status).toBe("open");
+      engine.commitments.observeMail([], [fact], false);
+      expect(store.getTask(tracked.taskId!)?.status).toBe("done");
+      expect(engine.commitments.list()[0].resolution).toContain("enviada");
+      expect(engine.commitments.trackedThreads()).toEqual([]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("Enviados es optativo y recibir un correo no prueba el cumplimiento de una promesa", () => {
+    const { orchestrator, cleanup } = makeTestEnv();
+    try {
+      const tracker = orchestrator.proactivity.commitments;
+      const fact = {
+        id: "m",
+        threadId: "a",
+        direction: "sent",
+        date: now.toISOString(),
+        summary: "Enviar informe",
+        commitment: "promise",
+      };
+      const evidence = parseMailEvidence([
+        fact,
+        { ...fact, id: "m2", commitment: "waiting" },
+        { ...fact, date: "??" },
+      ]);
+      expect(evidence).toHaveLength(2);
+      tracker.observeMail([], evidence, false);
+      expect(tracker.list()).toHaveLength(0);
+      tracker.observeMail([], evidence, true);
+      for (const c of tracker.list()) tracker.update(c.id, "start");
+      tracker.observeMail(
+        [],
+        [{ id: "m3", threadId: "a", date: plus(1).toISOString(), direction: "received" }],
+        true,
+      );
+      expect(tracker.list().find((c) => c.kind === "waiting")?.status).toBe("done");
+      expect(tracker.list().find((c) => c.kind === "promise")?.status).toBe("open");
+      expect(buildGmailTriagePrompt("is:unread")).not.toContain("in:sent");
+      expect(
+        buildGmailTriagePrompt("is:unread", null, { threads: ["a"], scanSent: true }),
+      ).toContain("in:sent");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("las decisiones del panel caducan en el móvil y una regla nueva no importa mensajes ya vistos", async () => {
+    const { connectors, orchestrator, store, cleanup } = makeTestEnv();
+    try {
+      const engine = orchestrator.proactivity;
+      await connectors.syncConnector("gmail");
+      const n = store
+        .listNotificationsSince(0)
+        .notifications.find((n) => n.body.includes("entrega"))!;
+      const suggestion = engine.commitments.list()[0];
+      engine.commitments.update(suggestion.id, "dismiss");
+      expect(engine.attention.details(n.id, n.interaction!.key)?.actions).toEqual([]);
+      expect(store.getMessage(n.interaction!.target!.id)?.decisionCard?.rejected).toBe(true);
+      engine.saveRule({ ...rule, contains: "" }, true);
+      await connectors.syncConnector("gmail");
+      expect(engine.commitments.list()).toHaveLength(0);
+      expect(engine.snapshot().runs).toHaveLength(0);
+      expect(store.listTasks()).toHaveLength(0);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("la pausa impide ejecutar reglas y botones, y las fechas del chat usan la hora local", async () => {
+    const { store, orchestrator, cleanup } = makeTestEnv();
+    try {
+      const engine = orchestrator.proactivity;
+      engine.commitments.observeChat(
+        "Mañana le mando el informe a las 14:30",
+        new Date(2026, 8, 10, 15),
+      );
+      const c = engine.commitments.list()[0];
+      expect(c.dueAt).toBe(new Date(2026, 8, 11, 14, 30).toISOString());
+      engine.commitments.update(c.id, "start");
+      const task = store.listTasks()[0];
+      await orchestrator.handleDueTask(task);
+      const n = store.getNotification(1)!;
+      engine.saveRule(rule, true);
+      store.updateConfig({ paused: true });
+      engine.dispatch({ trigger: rule.trigger, key: "key", title: "Factura", detail: "demo" });
+      expect(engine.snapshot().runs).toHaveLength(0);
+      await expect(
+        orchestrator.actOnNotification(n.id, n.interaction!.key, "done"),
+      ).rejects.toThrow();
+      store.updateConfig({ paused: false });
+      store.updateTask(task.id, { dueAt: plus(25).toISOString() });
+      await expect(
+        orchestrator.actOnNotification(n.id, n.interaction!.key, "done"),
+      ).rejects.toThrow();
+      expect(store.getTask(task.id)?.status).toBe("open");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("concentración cruza medianoche, respeta prioridades, descarta avisos vencidos y agrupa tras reinicio", () => {
+    const { store, events, orchestrator, cleanup } = makeTestEnv();
+    try {
+      const a = orchestrator.proactivity.attention;
+      const quiet = { ...a.settings, quietHours: true };
+      expect(inQuietHours(quiet, new Date(2026, 1, 1, 22))).toBe(true);
+      expect(inQuietHours(quiet, new Date(2026, 1, 2, 2))).toBe(true);
+      expect(inQuietHours(quiet, new Date(2026, 1, 2, 8))).toBe(false);
+      a.configure({ until: plus(25).toISOString() }, false, now);
+      a.send({ kind: "gmail", title: "A", body: "Contenido 1" }, now);
+      a.send({ kind: "github", title: "B", body: "Contenido 2" }, now);
+      const t = store.createTask({ title: "Cancelar" });
+      a.send(
+        {
+          kind: "task_due",
+          title: "C",
+          body: t.title,
+          target: { kind: "task", id: t.id, dueAt: null },
+        },
+        now,
+      );
+      store.updateTask(t.id, { status: "done" });
+      expect(store.listNotificationsSince(0).notifications).toHaveLength(0);
+      a.send({ kind: "github", title: "CI", body: "Urgente", urgent: true }, now);
+      expect(store.getLatestNotificationId()).toBe(1);
+      const next = new Proactivity(store, events);
+      next.tick(plus(24));
+      expect(next.attention.snapshot(plus(24)).deferred).toBe(3);
+      next.tick(plus(25));
+      next.tick(plus(26));
+      expect(store.getLatestNotificationId()).toBe(2);
+      expect(store.getNotification(2)?.title).toBe("2 avisos agrupados");
+      expect(store.getNotification(2)?.body).not.toContain("Cancelar");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("el aprendizaje por categoría se revierte y el calendario activa y libera el modo concentración", () => {
+    const { store, orchestrator, cleanup } = makeTestEnv();
+    try {
+      const engine = orchestrator.proactivity;
+      const a = engine.attention;
+      const alert = { kind: "gmail" as const, title: "Correo", body: "prueba" };
+      for (let i = 1; i <= 2; i++) {
+        a.send(alert, now);
+        a.feedback(i, "later");
+        expect(() => a.feedback(i, "later")).toThrow();
+      }
+      a.send(alert, now);
+      expect(store.getLatestNotificationId()).toBe(2);
+      expect(a.snapshot(now).grouped).toContain("gmail");
+      engine.tick(plus(30));
+      a.feedback(3, "useful");
+      expect(a.snapshot(plus(30)).grouped).toHaveLength(0);
+      store.updateConnector("gcalendar", { enabled: true });
+      store.setConnectorSnapshot("calendar", {
+        events: [
+          {
+            id: "r",
+            title: "Daily",
+            start: now.toISOString(),
+            end: plus(45).toISOString(),
+            allDay: false,
+            attendees: [],
+          },
+        ],
+      });
+      engine.saveRule(
+        { ...rule, trigger: "calendar.ended", contains: "", action: "commitment" },
+        true,
+      );
+      a.configure({ meetings: true }, false, plus(31));
+      a.send(alert, plus(31));
+      expect(a.snapshot(plus(31)).focusReason).toBe("En reunión");
+      engine.tick(plus(45));
+      engine.tick(plus(46));
+      expect(store.getLatestNotificationId()).toBe(4);
+      expect(engine.commitments.list()).toHaveLength(1);
+      expect(store.listTasks()).toHaveLength(1);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("Android pospone una sola vez, reavisa, completa un compromiso y rechaza acciones de otro destino", async () => {
+    const { store, app, orchestrator, scheduler, cleanup } = makeTestEnv();
+    try {
+      const engine = orchestrator.proactivity;
+      engine.saveRule({ ...rule, action: "notify", trigger: "commitment.due", contains: "" }, true);
+      await app.request(
+        "/api/proactivity/commitments",
+        post({ title: "Probar", kind: "promise", dueAt: "2000-01-01T00:00:00Z" }),
+      );
+      await scheduler.tick();
+      const n = store.getNotification(store.getLatestNotificationId())!;
+      expect(n.kind).toBe("commitment");
+      expect(n.interaction?.actions).toEqual(["done", "snooze"]);
+      expect(engine.snapshot().runs).toHaveLength(1);
+      const path = `/api/notifications/${n.id}/action`;
+      const key = n.interaction!.key;
+      expect((await app.request(path, post({ action: "done", key: "bad" }))).status).toBe(409);
+      expect((await app.request(path, post({ action: "approve", key }))).status).toBe(409);
+      expect((await app.request(path, post({ action: "snooze", key }))).status).toBe(200);
+      expect((await app.request(path, post({ action: "done", key }))).status).toBe(409);
+      const after = store.listTasks()[0].dueAt!;
+      expect(Date.parse(after)).toBeGreaterThan(Date.now());
+      await scheduler.tick(new Date(Date.parse(after) + 1000));
+      const next = store.getNotification(store.getLatestNotificationId())!;
+      expect(next.id).toBeGreaterThan(n.id);
+      await orchestrator.actOnNotification(next.id, next.interaction!.key, "done");
+      expect(engine.commitments.list()[0].status).toBe("done");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("Android usa el mismo circuito de aprobación, valida el token remoto y bloquea repeticiones", async () => {
+    const { app, store, orchestrator, cleanup } = makeTestEnv();
+    try {
+      for (const action of ["approve", "reject"]) {
+        const turn = await orchestrator.handleOrchestratorMessage(
+          "quiero enviar mail de confirmación",
+        );
+        const pending = String(turn.replyMessage?.decisionCard?.payload?.actionId);
+        const n = store.getNotification(store.getLatestNotificationId())!;
+        const path = `/api/notifications/${n.id}`;
+        const key = n.interaction!.key;
+        const detail = await app.request(path + "/details", post({ key }));
+        expect(await detail.text()).toContain("destinatario@ejemplo.com");
+        const remote = post({ key, action });
+        expect(
+          (
+            await app.request(path + "/action", {
+              ...remote,
+              headers: { ...remote.headers, "x-agente-remote-ip": "100.90.1.1" },
+            })
+          ).status,
+        ).toBe(403);
+        expect(store.getPendingAction(pending)?.status).toBe("pending");
+        const responses = await Promise.all(
+          [1, 2].map(() => app.request(path + "/action", post({ key, action }))),
+        );
+        expect(responses.map((r) => r.status).sort()).toEqual([200, 409]);
+        expect(store.getPendingAction(pending)?.status).toBe(
+          action === "approve" ? "executed" : "rejected",
+        );
+        expect(await orchestrator.rejectDecision(turn.replyMessage!.id)).toBeNull();
+      }
     } finally {
       cleanup();
     }

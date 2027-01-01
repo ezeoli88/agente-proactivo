@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import type {
   DecisionCard,
   DecisionCardBrand,
@@ -290,7 +290,7 @@ const GMAIL_STATUS_LABELS: Record<
   summary: { label: "Resumen", cls: "" },
 };
 
-export function GmailCardView({ card }: { card: UiGmailCard }) {
+export const GmailCardView = memo(function GmailCardView({ card }: { card: UiGmailCard }) {
   const [expanded, setExpanded] = useState(false);
   const statusInfo = card.status ? GMAIL_STATUS_LABELS[card.status] : null;
   const body = card.body?.trim() ?? "";
@@ -358,7 +358,7 @@ export function GmailCardView({ card }: { card: UiGmailCard }) {
       )}
     </div>
   );
-}
+});
 
 /* ==================== GOOGLE CALENDAR CARD ==================== */
 
@@ -373,7 +373,7 @@ const CAL_STATUS_LABELS: Record<
   deleted: { label: "Eliminado", cls: "is-err" },
 };
 
-export function CalendarCardView({ card }: { card: UiCalendarCard }) {
+export const CalendarCardView = memo(function CalendarCardView({ card }: { card: UiCalendarCard }) {
   const parts = parseCalendarDateParts(card.start, card.end, card.allDay);
   const statusInfo = card.status ? CAL_STATUS_LABELS[card.status] : null;
 
@@ -460,11 +460,11 @@ export function CalendarCardView({ card }: { card: UiCalendarCard }) {
       </div>
     </div>
   );
-}
+});
 
 /* ==================== SEARCH / PRODUCTS CARD ==================== */
 
-export function SearchCardView({ card }: { card: UiSearchCard }) {
+export const SearchCardView = memo(function SearchCardView({ card }: { card: UiSearchCard }) {
   const [brokenImgs, setBrokenImgs] = useState<Record<number, boolean>>({});
   const sourceLabel = card.source || card.items[0]?.source;
 
@@ -496,6 +496,7 @@ export function SearchCardView({ card }: { card: UiSearchCard }) {
                     src={item.image}
                     alt={item.title}
                     loading="lazy"
+                    decoding="async"
                     referrerPolicy="no-referrer"
                     onError={() =>
                       setBrokenImgs((prev) => ({ ...prev, [idx]: true }))
@@ -549,11 +550,11 @@ export function SearchCardView({ card }: { card: UiSearchCard }) {
       </div>
     </div>
   );
-}
+});
 
 /* ==================== METRICS / KPI CARD ==================== */
 
-export function MetricsCardView({ card }: { card: UiMetricsCard }) {
+export const MetricsCardView = memo(function MetricsCardView({ card }: { card: UiMetricsCard }) {
   return (
     <div className="rich-card rich-card-metrics">
       <div className="rich-card-head">
@@ -589,7 +590,7 @@ export function MetricsCardView({ card }: { card: UiMetricsCard }) {
       </div>
     </div>
   );
-}
+});
 
 /* ==================== SANDBOXED ON-THE-FLY WIDGET ==================== */
 
@@ -691,7 +692,7 @@ function buildWidgetSrcDoc(
 </html>`;
 }
 
-export function WidgetSandboxCard({
+export const WidgetSandboxCard = memo(function WidgetSandboxCard({
   card,
   resolvedDark,
 }: {
@@ -699,15 +700,32 @@ export function WidgetSandboxCard({
   resolvedDark: boolean;
 }) {
   const widgetId = useId();
+  const hostRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [collapsed, setCollapsed] = useState(false);
+  const [inView, setInView] = useState(() => typeof IntersectionObserver === "undefined");
   const [frameHeight, setFrameHeight] = useState(() =>
     Math.max(100, Math.min(640, card.height ?? 220)),
   );
 
+  useEffect(() => {
+    if (inView || !hostRef.current || typeof IntersectionObserver === "undefined") return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          setInView(true);
+          io.disconnect();
+        }
+      },
+      { rootMargin: "240px" },
+    );
+    io.observe(hostRef.current);
+    return () => io.disconnect();
+  }, [inView]);
+
   const srcDoc = useMemo(
-    () => buildWidgetSrcDoc(widgetId, card.html, resolvedDark),
-    [widgetId, card.html, resolvedDark],
+    () => (inView && !collapsed ? buildWidgetSrcDoc(widgetId, card.html, resolvedDark) : ""),
+    [inView, collapsed, widgetId, card.html, resolvedDark],
   );
 
   useEffect(() => {
@@ -734,7 +752,7 @@ export function WidgetSandboxCard({
   }, [widgetId]);
 
   return (
-    <div className="rich-card rich-card-widget">
+    <div ref={hostRef} className="rich-card rich-card-widget">
       <div className="rich-card-head">
         <div className="rich-card-brand">
           <span className="rich-brand-dot">
@@ -757,7 +775,7 @@ export function WidgetSandboxCard({
         </div>
       </div>
 
-      {!collapsed && (
+      {!collapsed && inView && (
         <iframe
           ref={iframeRef}
           title={card.title || "Widget interactivo"}
@@ -768,13 +786,16 @@ export function WidgetSandboxCard({
           style={{ height: frameHeight }}
         />
       )}
+      {!collapsed && !inView && (
+        <div style={{ height: frameHeight }} aria-hidden="true" />
+      )}
     </div>
   );
-}
+});
 
 /* ==================== UNIFIED RICH CARD LIST ==================== */
 
-export function RichCardList({
+export const RichCardList = memo(function RichCardList({
   cards,
   resolvedDark,
 }: {
@@ -807,7 +828,7 @@ export function RichCardList({
       })}
     </div>
   );
-}
+});
 
 /* ==================== BRANDED DECISION / APPROVAL CARD ==================== */
 
@@ -831,7 +852,7 @@ export function inferDecisionBrand(card: DecisionCard): DecisionCardBrand | unde
   return undefined;
 }
 
-export function BrandedDecisionCard({
+export const BrandedDecisionCard = memo(function BrandedDecisionCard({
   card,
   messageId,
   hasLinkedThread,
@@ -1111,4 +1132,4 @@ export function BrandedDecisionCard({
       )}
     </div>
   );
-}
+});
